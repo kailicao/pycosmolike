@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]  # PEP 639 license fields
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pycosmolike"
+version = "0.0.1"
+description = "CosmoLike in Python: a translation in the current structure, as scaffolding for a new design"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.13"  # math.fma, for the C's fma
+dependencies = ["numpy", "scipy"]
+
+[project.optional-dependencies]
+accel = ["numba", "llvmlite"]  # the covariance's compiled kernels (legacy/accel.py)
+hdf5 = ["h5py"]  # legacy/hdf5.py, for HDF5 inputs
+
+[tool.setuptools.packages.find]
+include = ["pycosmolike*"]
+
+# Lint settings (ruff). The translation keeps CosmoLike's names, in their case (N rules not selected), and allows
+# several statements on one line (E701, E702), so that a line can mirror a C line that does the same; lines may run
+# to 120 characters.
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E701", "E702", "E741"]

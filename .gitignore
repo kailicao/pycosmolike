@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.claude/
+.ruff_cache/
+*.npy
+*.npz
+build/
