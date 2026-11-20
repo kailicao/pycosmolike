@@ -989,12 +989,12 @@ def _halo_moments_cov_weights_nb(a, mass, hb, fp, model, variance_table, slope_t
                                                   mass_min, a[row])
 
 
-@accel.njit
+@accel.njit_parallel
 def _halo_moments_cov_profile_nb(k, mass, mass_min, concentration, tab, lim0, inv_spacing, n_nodes, rho_delta,
                                  profile):
     """Numba kernel of halo_moments_cov's stage 3: u(k|M) at every (a, k, M) and at the M_min completion halo (1 at
     k = 0), through the twin of u_nfw_c; the chunks of the plain loop only partition the masses, so one pass over
-    them writes the same values.
+    them writes the same values. The (a, k) points are spread over the threads (accel.prange).
 
     Parameters: k [na][nk]; mass [3][nmass]; mass_min; concentration [na][nmass+1]; tab, lim0, inv_spacing,
         n_nodes, the nfw_ table; rho_delta = Delta*rho_crit*Omega_m; profile [na][nk][nmass+1], written.
@@ -1003,15 +1003,16 @@ def _halo_moments_cov_profile_nb(k, mass, mass_min, concentration, tab, lim0, in
     na = k.shape[0]
     nk = k.shape[1]
     nmass = mass.shape[1]
-    for row in range(na):
-        for index in range(nk):
-            for node in range(nmass+1):
-                m = mass[0, node] if node < nmass else mass_min
-                value = 1.0
-                if k[row, index] > 0.0:
-                    value = halo._u_nfw_c_nb(tab, lim0, inv_spacing, n_nodes, rho_delta, concentration[row, node],
-                                             k[row, index], m)
-                profile[row, index, node] = value
+    for point in accel.prange(na*nk):
+        row = point // nk
+        index = point % nk
+        for node in range(nmass+1):
+            m = mass[0, node] if node < nmass else mass_min
+            value = 1.0
+            if k[row, index] > 0.0:
+                value = halo._u_nfw_c_nb(tab, lim0, inv_spacing, n_nodes, rho_delta, concentration[row, node],
+                                         k[row, index], m)
+            profile[row, index, node] = value
 
 
 @accel.njit
@@ -1045,11 +1046,12 @@ def _halo_moments_cov_i11_nb(profile, weights, completion, tail_nodes, ntail, ta
             i11[row, index] = result+completion[row]*u[nmass]
 
 
-@accel.njit
+@accel.njit_parallel
 def _halo_moments_cov_pairs_nb(profile, weights, pairs, moments):
     """Numba kernel of halo_moments_cov's stage 4b: the five pair moments of each (K, Q) pair (one SIMD lane of the
     plain loop: the products u(K)u(Q), times u(Q), times u(K), squared, each a rounded product, then a fused
-    multiply-add per moment and mass node, in increasing mass).
+    multiply-add per moment and mass node, in increasing mass). The (a, pair) points are spread over the threads
+    (accel.prange), each pair's sums computed serially by one thread.
 
     Parameters: profile [na][nk][nmass+1]; weights [5][na][nmass]; pairs [2][npair]; moments [5][na][npair],
         written.
@@ -1058,27 +1060,28 @@ def _halo_moments_cov_pairs_nb(profile, weights, pairs, moments):
     na = profile.shape[0]
     nmass = weights.shape[2]
     npair = pairs.shape[1]
-    for row in range(na):
-        for pair in range(npair):
-            uk = profile[row, pairs[0, pair]]
-            uq = profile[row, pairs[1, pair]]
-            s0 = 0.0
-            s1 = 0.0
-            s2 = 0.0
-            s3 = 0.0
-            s4 = 0.0
-            for node in range(nmass):
-                product = uk[node]*uq[node]
-                kqq = product*uq[node]
-                kkq = product*uk[node]
-                kkqq = product*product
-                s0 = accel.fma(product, weights[1, row, node], s0)
-                s1 = accel.fma(product, weights[2, row, node], s1)
-                s2 = accel.fma(kqq, weights[3, row, node], s2)
-                s3 = accel.fma(kkq, weights[3, row, node], s3)
-                s4 = accel.fma(kkqq, weights[4, row, node], s4)
-            moments[0, row, pair] = s0
-            moments[1, row, pair] = s1
-            moments[2, row, pair] = s2
-            moments[3, row, pair] = s3
-            moments[4, row, pair] = s4
+    for point in accel.prange(na*npair):
+        row = point // npair
+        pair = point % npair
+        uk = profile[row, pairs[0, pair]]
+        uq = profile[row, pairs[1, pair]]
+        s0 = 0.0
+        s1 = 0.0
+        s2 = 0.0
+        s3 = 0.0
+        s4 = 0.0
+        for node in range(nmass):
+            product = uk[node]*uq[node]
+            kqq = product*uq[node]
+            kkq = product*uk[node]
+            kkqq = product*product
+            s0 = accel.fma(product, weights[1, row, node], s0)
+            s1 = accel.fma(product, weights[2, row, node], s1)
+            s2 = accel.fma(kqq, weights[3, row, node], s2)
+            s3 = accel.fma(kkq, weights[3, row, node], s3)
+            s4 = accel.fma(kkqq, weights[4, row, node], s4)
+        moments[0, row, pair] = s0
+        moments[1, row, pair] = s1
+        moments[2, row, pair] = s2
+        moments[3, row, pair] = s3
+        moments[4, row, pair] = s4

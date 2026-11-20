@@ -5,10 +5,12 @@ Translates cosmolike/bias.h and cosmolike/bias.c (cocoa-cosmolike-core 3ab49b0).
 
 import math
 
+import numpy as np
+
 from pycosmolike.legacy.cosmolike import structs
 from pycosmolike.legacy.cosmolike import cosmo3D
 from pycosmolike.legacy.cosmolike import redshift_spline
-from pycosmolike.legacy import log
+from pycosmolike.legacy import accel, log
 
 # Model codes of like.galaxy_bias_model[], one group per slot (C lines 7-24 of bias.h).
 B1_PER_BIN = 0
@@ -169,6 +171,35 @@ def gbmag(z: float, ni: int) -> float:
                   structs.like.galaxy_bias_model[4])
         raise SystemExit(1)
     return ans
+
+
+@accel.njit_inline
+def _gb1_nb(z, ni, args):
+    """Twin of gb1 for the Numba kernels (accel.py), in its operations; the models B1_PER_BIN and B1_POWER_LAW
+    (bias_args gives None for the others), the bin checked by the caller.
+
+    Parameters: z, ni: as gb1's; args, the tuple of bias_args. Returns: b1.
+    """
+    gb, model_b1 = args
+    if model_b1 == B1_PER_BIN:
+        return gb[0, ni]
+    return gb[0, 0] * math.pow(1 + z, gb[0, 1])
+
+
+@accel.njit_inline
+def _gbmag_nb(z, ni, args):
+    """Twin of gbmag for the Numba kernels (accel.py): bmag per bin. Parameters: as _gb1_nb's. Returns: bmag."""
+    gb, model_b1 = args
+    return gb[4, ni]
+
+
+def bias_args() -> tuple | None:
+    """Not in the C: the arguments of _gb1_nb and _gbmag_nb (nuisance.gb, like.galaxy_bias_model[0]), or None when
+    the models are not those the twins cover (b1 per bin or as a power law, bmag per bin)."""
+    m = structs.like.galaxy_bias_model
+    if m[0] not in (B1_PER_BIN, B1_POWER_LAW) or m[4] != BMAG_PER_BIN:
+        return None
+    return (np.ascontiguousarray(structs.nuisance.gb, dtype=np.float64), int(m[0]))
 
 
 def gbK(z: float, ni: int) -> float:

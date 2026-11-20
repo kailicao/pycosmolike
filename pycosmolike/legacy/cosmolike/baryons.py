@@ -77,6 +77,8 @@ def reset_bary_struct() -> None:
 
     Returns nothing.
     """
+    # `cosmolike/baryons.c`, suspected bug 3: neither this function nor the two loaders redraw a cache key, so a data
+    # vector computed next at the same cosmology and nuisance parameters is the cached one; kept as in the C.
     # Switch off and zero the sizes (C lines 41-44).
     bary.is_Pk_bary = 0
     bary.T = None

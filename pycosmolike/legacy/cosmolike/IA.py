@@ -32,7 +32,7 @@ import math
 
 import numpy as np
 
-from pycosmolike.legacy import gsl
+from pycosmolike.legacy import accel, gsl
 from pycosmolike.legacy.cosmolike import structs
 from pycosmolike.legacy.cosmolike import basics
 from pycosmolike.legacy.cosmolike import cosmo3D
@@ -532,3 +532,64 @@ def IA_BTA_Z1(a: float, growfac_a: float, n1: int) -> float:
     res = np.zeros(2)
     IA_BTA_Z1Z2(a, growfac_a, n1, n1, res)
     return res[0]
+
+
+@accel.njit_inline
+def _IA_A1_Z1_nb(a, growfac_a, n1, args):
+    """Twin of IA_A1_Z1 for the Numba kernels (accel.py), in IA_A1_Z1Z2's operations for one bin; the models NO_IA,
+    IA_REDSHIFT_BINNING, and IA_REDSHIFT_EVOLUTION (IA_args gives None for the others), a > 0 checked by the caller.
+
+    Parameters: a, growfac_a, n1: as IA_A1_Z1's; args, the tuple of IA_args. Returns: C1.
+    """
+    model, ia, oneplusz0_ia, c1rhocrit_ia, Omega_m = args
+    A_Z1 = 0.0
+    if model == IA_REDSHIFT_BINNING:
+        A_Z1 = ia[0, n1]
+    elif model == IA_REDSHIFT_EVOLUTION:
+        A_Z1 = ia[0, 0]*math.pow((1.0/a)/oneplusz0_ia, ia[0, 1])
+    x = Omega_m*c1rhocrit_ia/growfac_a
+    return A_Z1 * x
+
+
+@accel.njit_inline
+def _IA_A2_Z1_nb(a, growfac_a, n1, args):
+    """Twin of IA_A2_Z1 for the Numba kernels (accel.py), in IA_A2_Z1Z2's operations for one bin; the models of
+    _IA_A1_Z1_nb.
+
+    Parameters: a, growfac_a, n1: as IA_A2_Z1's; args, the tuple of IA_args. Returns: C2.
+    """
+    model, ia, oneplusz0_ia, c1rhocrit_ia, Omega_m = args
+    A2_Z1 = 0.0
+    if model == IA_REDSHIFT_BINNING:
+        A2_Z1 = ia[1, n1]
+    elif model == IA_REDSHIFT_EVOLUTION:
+        A2_Z1 = ia[1, 0]*math.pow(1.0/(a*oneplusz0_ia), ia[1, 1])
+    x = Omega_m*c1rhocrit_ia/(growfac_a*growfac_a)
+    return A2_Z1 * x
+
+
+@accel.njit_inline
+def _IA_BTA_Z1_nb(a, growfac_a, n1, args):
+    """Twin of IA_BTA_Z1 for the Numba kernels (accel.py), in IA_BTA_Z1Z2's operations for one bin; the models of
+    _IA_A1_Z1_nb.
+
+    Parameters: a, growfac_a, n1: as IA_BTA_Z1's; args, the tuple of IA_args. Returns: b_TA.
+    """
+    model, ia, oneplusz0_ia, c1rhocrit_ia, Omega_m = args
+    BTA_Z1 = 1.0
+    if model == IA_REDSHIFT_BINNING:
+        BTA_Z1 = ia[2, n1]
+    elif model == IA_REDSHIFT_EVOLUTION:
+        BTA_Z1 = ia[2, 0]
+    return BTA_Z1
+
+
+def IA_args() -> tuple | None:
+    """Not in the C: the arguments of the IA twins (the tuple args: nuisance.IA, nuisance.ia, oneplusz0_ia,
+    c1rhocrit_ia, cosmology.Omega_m), or None for a model the twins do not cover (IA_NLA_LF, or an unknown code,
+    whose errors the plain functions report)."""
+    n = structs.nuisance
+    if n.IA not in (NO_IA, IA_REDSHIFT_BINNING, IA_REDSHIFT_EVOLUTION):
+        return None
+    return (int(n.IA), np.ascontiguousarray(n.ia, dtype=np.float64), float(n.oneplusz0_ia), float(n.c1rhocrit_ia),
+            float(structs.cosmology.Omega_m))

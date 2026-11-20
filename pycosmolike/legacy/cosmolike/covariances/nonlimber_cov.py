@@ -367,6 +367,10 @@ def nonlimber_pairs_cov(radial: "spectra_cov.radial_cov", logarithmic: "spectra_
             # field; the growth D(a) already sits in the transfers.
             # (C lines 334-350)
             cosmo3D.p_lin_at_a(1.0, waves[0][index], nk, waves[1][index])
+            if accel.USE_NUMBA:  # the Numba kernel of the two loops below (accel.py)
+                _nonlimber_pairs_cov_transfer_nb(waves[0][index], waves[1][index], nk, dlnchi, ell,
+                                                 np.asarray(transfer[index]), radial.nlens, nfield, nrsd)
+                continue
             for node in range(nk):
                 k = waves[0][index][node]
                 measure = (2.0/math.pi)*dlnchi*k*k*k
@@ -566,6 +570,39 @@ def apply_nonlimber_cov(radial: "spectra_cov.radial_cov", amin: float, nwindow: 
             pair += 1
     # free(correction): nothing in Python
     correction = None  # noqa: F841
+
+
+@accel.njit
+def _nonlimber_pairs_cov_transfer_nb(k, power, nk, dlnchi, ell, transfer, nlens, nfield, nrsd):
+    """Numba kernel of nonlimber_pairs_cov's loops at one multipole: the power times the radial measure, then each
+    field's total transfer (density, plus the spin-weighted lensing or magnification term, minus the RSD term), in
+    the plain loops' operations.
+
+    Parameters: k [nk], the wavenumbers; power [nk], P_lin(k), multiplied in place by the measure; nk, dlnchi, ell,
+        nlens, nfield, nrsd: as there; transfer [ncomponent][nk], this multipole's rows, the fields' rows changed in
+        place.
+    Returns: nothing.
+    """
+    for node in range(nk):
+        kk = k[node]
+        measure = (2.0/math.pi)*dlnchi*kk*kk*kk
+        if (node == 0
+                or node == nk-1):
+            measure *= 0.5
+        power[node] *= measure
+    for field in range(nfield):
+        factor = ell*(ell+1.0)
+        if field >= nlens:
+            factor = math.sqrt((ell-1.0)*ell*(ell+1.0)*(ell+2.0))
+        if (nrsd > 0
+                and field < nlens):
+            for node in range(nk):
+                transfer[field, node] = (transfer[field, node]+factor*transfer[nlens+field, node]
+                                         - transfer[nlens+nfield+field, node])
+        else:
+            for node in range(nk):
+                density = transfer[field, node] if field < nlens else 0.0
+                transfer[field, node] = density+factor*transfer[nlens+field, node]
 
 
 @accel.njit

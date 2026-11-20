@@ -315,24 +315,91 @@ def _gaussian_wick_cov_nb(ell_min, nell, fsky, cl_ac, cl_bd, cl_ad, cl_bc, noise
         gaussian[node] = (signal + mixed_ac_bd + mixed_ad_bc + pure_noise)/mode_count
 
 
+# The estimators as plain ints, for the kernels.
+_XI_MINUS = int(XI_MINUS_COV)
+_GAMMA_T = int(GAMMA_T_COV)
+_W_THETA = int(W_THETA_COV)
+
+_PROJECT_CHUNK = 256  # multipoles per chunk of _gaussian_project_cov_nb's transposed copies (kept in cache)
+
+
 @accel.njit
 def _gaussian_project_cov_nb(kernel_left, kernel_right, gaussian, nell, out):
     """Numba kernel of gaussian_project_cov: out[i][j] = the sum over nodes, in increasing ell, of
     fma(kernel_left[i][node]*gaussian[node], kernel_right[j][node], total), the arithmetic of one SIMD lane of
     the C's tiled loop (the left row weighted once by G, then one fused multiply-add per node for each column).
+    The work arrays are allocated here; the loops are _gaussian_project_cov_work_nb's.
 
     Parameters: kernel_left [nleft][nell]; kernel_right [nright][nell]; gaussian [nell]; nell; out [nleft][nright],
         written.
     Returns: nothing.
     """
     nleft = kernel_left.shape[0]
+    nright4 = (kernel_right.shape[0] + 3)//4*4
+    _gaussian_project_cov_work_nb(kernel_left, kernel_right, gaussian, nell, np.empty((_PROJECT_CHUNK, nleft)),
+                                  np.empty((_PROJECT_CHUNK, nright4)), np.empty((nleft, nright4)), out)
+
+
+@accel.njit_inline
+def _gaussian_project_cov_work_nb(kernel_left, kernel_right, gaussian, nell, weighted, right_t, total, out):
+    """The loops of _gaussian_project_cov_nb, on work arrays passed in (for a caller that runs it many times).
+
+    Every (i, j) sum is its own chain, in increasing ell, as in the plain loop; the loops are ordered so that the
+    nleft*nright chains advance together, one multipole at a time, over copies of the operators transposed in
+    chunks of _PROJECT_CHUNK multipoles: each operator row is read from memory once, not once per row of the other
+    side, and the innermost loop, over the right columns, is one fused multiply-add per column, which LLVM packs
+    into 4-lane vector instructions (vfmadd...pd on ymm registers), each lane still its own column's chain. The
+    columns are padded with zeros to a multiple of 4, so that no column falls to a scalar remainder; the padding
+    columns' sums are discarded.
+
+    Parameters: kernel_left, kernel_right, gaussian, nell, out: as _gaussian_project_cov_nb's; weighted
+        [_PROJECT_CHUNK][>=nleft], right_t [_PROJECT_CHUNK][>=nright4], total [>=nleft][>=nright4]: work, with
+        nright4 = nright rounded up to a multiple of 4.
+    Returns: nothing.
+    """
+    nleft = kernel_left.shape[0]
     nright = kernel_right.shape[0]
-    weighted = np.empty(nell)
+    nright4 = (nright + 3)//4*4
     for left in range(nleft):
-        for node in range(nell):
-            weighted[node] = kernel_left[left, node]*gaussian[node]
+        for right in range(nright4):
+            total[left, right] = 0.0
+    for node in range(_PROJECT_CHUNK):
+        for right in range(nright, nright4):
+            right_t[node, right] = 0.0
+    for start in range(0, nell, _PROJECT_CHUNK):
+        stop = min(start + _PROJECT_CHUNK, nell)
+        for left in range(nleft):
+            for node in range(start, stop):
+                weighted[node-start, left] = kernel_left[left, node]*gaussian[node]
         for right in range(nright):
-            total = 0.0
-            for node in range(nell):
-                total = accel.fma(weighted[node], kernel_right[right, node], total)
-            out[left, right] = total
+            for node in range(start, stop):
+                right_t[node-start, right] = kernel_right[right, node]
+        for node in range(stop-start):
+            for left in range(nleft):
+                w = weighted[node, left]
+                for right in range(nright4):
+                    total[left, right] = accel.fma(w, right_t[node, right], total[left, right])
+    for left in range(nleft):
+        for right in range(nright):
+            out[left, right] = total[left, right]
+
+
+@accel.njit_inline
+def _gaussian_noise_pair_cov_nb(probe_left, probe_right, a, b, c, d, noise_a, noise_b, pair_area_sr2):
+    """Twin of gaussian_noise_pair_cov after its checks (the caller makes them), in its operations.
+
+    Parameters: probe_left, probe_right; a, b, c, d, the catalog IDs (fields); noise_a, noise_b (noise_ab);
+        pair_area_sr2. Returns: the covariance for the same angular bin.
+    """
+    if probe_left != probe_right:
+        return 0.0
+    direct = int(a == c
+                 and b == d)
+    exchanged = int(a == d
+                    and b == c)
+    pair_variance = noise_a*noise_b/pair_area_sr2
+    if probe_left == _GAMMA_T:
+        return direct*pair_variance
+    if probe_left == _W_THETA:
+        return (direct + exchanged)*pair_variance
+    return 2.0*(direct + exchanged)*pair_variance

@@ -1916,6 +1916,129 @@ def nfw_um4(vc: v4d, vx: v4d, vlnx: v4d, vln1c: v4d) -> v4d:
 
 
 # ---------------------------------------------------------------------------
+# Numba path of the 1-halo sums of p_gm and p_gg: nfw_um4 lane by lane
+# (_nfw_um4_lane_nb) and the coarse ln k row of the sums
+# (_halo_1h_coarse_nb). Not translations of C functions: each lane of
+# nfw_um4 runs the operations simde.py runs on it, in the same order (a
+# fused multiply-add as accel.fma exactly where nfw_fmadd4 or nfw_fnmadd4
+# fuses, the instructions' max, min, trunc, and sign-bit tests), so the
+# lane's value is bitwise that of the plain path; the lanes' partial sums
+# and their horizontal sum keep simde's lane order.
+# ---------------------------------------------------------------------------
+@accel.njit_inline
+def _nfw_pos4_lane_nb(lim0, inv_spacing, last_cell, lnt):
+    """One lane of nfw_pos4: (i, frac) of ln t, with max_pd's, round_pd's (toward zero), and min_pd's operations;
+    last_cell is float(n_nodes - 2)."""
+    clamped = lnt if lnt > lim0 else lim0     # simde_mm256_max_pd
+    pos = (clamped - lim0)*inv_spacing
+    trunc = np.trunc(pos)                      # simde_mm256_round_pd(TO_ZERO)
+    node = trunc if trunc < last_cell else last_cell  # simde_mm256_min_pd
+    return int(node), pos - node
+
+
+@accel.njit_inline
+def _nfw_G_asym4_lane_nb(v, lnt):
+    """One lane of nfw_G_asym4: v(1 - 6v(1 - 20v(1 - 42v(1 - 72v)))) + ln t, fused as there."""
+    poly = accel.fma(-72.0, v, 1.0)
+    poly = accel.fma(-(42.0*v), poly, 1.0)
+    poly = accel.fma(-(20.0*v), poly, 1.0)
+    poly = accel.fma(-(6.0*v), poly, 1.0)
+    return accel.fma(v, poly, lnt)
+
+
+@accel.njit_inline
+def _nfw_um4_lane_nb(tab_f, tab_G, lim0, inv_spacing, last_cell, c, x, lnx, ln1c):
+    """One lane of nfw_um4: u m(c) of one node, by nfw_um4's operations on that lane (the table read where
+    NFW_TASY - t has its sign bit clear, the asymptotic series where it is set)."""
+    lnxu = lnx + ln1c
+    xu = (1.0 + c)*x
+    asym_u = math.copysign(1.0, NFW_TASY - xu) < 0.0  # movemask's sign bit
+    asym_x = math.copysign(1.0, NFW_TASY - x) < 0.0
+
+    # f(xu), G(xu): nfw_pos4 and nfw_read4, or the series
+    if not asym_u:
+        iu, frac_u = _nfw_pos4_lane_nb(lim0, inv_spacing, last_cell, lnxu)
+        Gu = accel.fma(frac_u, tab_G[iu + 1] - tab_G[iu], tab_G[iu])
+        fu = accel.fma(frac_u, tab_f[iu + 1] - tab_f[iu], tab_f[iu])
+    else:
+        v = 1.0/(xu*xu)
+        poly = accel.fma(-56.0, v, 1.0)
+        poly = accel.fma(-(30.0*v), poly, 1.0)
+        poly = accel.fma(-(12.0*v), poly, 1.0)
+        poly = accel.fma(-(2.0*v), poly, 1.0)
+        fu = poly/xu
+        Gu = _nfw_G_asym4_lane_nb(v, lnxu)
+
+    # G(x)
+    if not asym_x:
+        ix, frac_x = _nfw_pos4_lane_nb(lim0, inv_spacing, last_cell, lnx)
+        Gx = accel.fma(frac_x, tab_G[ix + 1] - tab_G[ix], tab_G[ix])
+    else:
+        Gx = _nfw_G_asym4_lane_nb(1.0/(x*x), lnx)
+
+    # u m(c), section 4 of nfw_um4
+    two_gu = 2.0*(Gu - lnxu)
+    sin_half = math.sin((0.5*c)*x)
+    sin_full = math.sin(c*x)
+    g_diff = (Gx - Gu) + ln1c
+    f_term = fu - 1.0/xu
+    vsum = accel.fma(two_gu*sin_half, sin_half, g_diff)
+    return accel.fma(f_term, sin_full, vsum)
+
+
+@accel.njit
+def _halo_1h_coarse_nb(tab, lim0, inv_spacing, n_nodes, n_coarse, lnk_first, k_step, dlnk, nnode, same,
+                       conc_a, r_a, lnr_a, ln1c_a, conc_b, r_b, lnr_b, ln1c_b, w_a, w_b, ln_coarse):
+    """The coarse ln k row of the 1-halo sum of p_gm or p_gg: at each coarse node c, ln of
+    sum_q u_a (w_a[q] u_b + w_b[q]), four nodes per step as the plain loop's nfw_um4 steps (per-lane partial sums
+    fused, added in lane order) and a scalar tail by nfw_um (_nfw_um_nb), unfused, as there.
+
+    Parameters: tab, nfw_.tab; lim0, inv_spacing, n_nodes, nfw_'s fields; n_coarse, lnk_first, k_step, dlnk, as in
+    the plain loop; nnode, the mass nodes; same, 1 when u_b = u_a (p_gm's same_conc, and p_gg, whose sum has one
+    profile: there the a set is the galaxy profile); conc_a, r_a, lnr_a, ln1c_a and conc_b, r_b, lnr_b, ln1c_b, the
+    nodes' c, r_s, ln r_s, ln(1 + c) of the two profiles (b unread when same); w_a, w_b, the weights (p_gm's W1, W0;
+    p_gg's W2, W1); ln_coarse, [n_coarse] output.
+    Returns -1, or the first coarse node whose sum is not positive (ln_coarse filled up to it).
+    """
+    tab_f = tab[0]
+    tab_G = tab[1]
+    last_cell = float(n_nodes - 2)
+    acc = np.empty(4)
+    for c in range(n_coarse):
+        lnk = lnk_first + (c*k_step)*dlnk
+        kj = math.exp(lnk)
+
+        for lane in range(4):
+            acc[lane] = 0.0
+        q = 0
+        while q <= nnode - 4:
+            for lane in range(4):
+                p = q + lane
+                um = _nfw_um4_lane_nb(tab_f, tab_G, lim0, inv_spacing, last_cell,
+                                      conc_a[p], kj*r_a[p], lnk + lnr_a[p], ln1c_a[p])
+                ug = um
+                if not same:
+                    ug = _nfw_um4_lane_nb(tab_f, tab_G, lim0, inv_spacing, last_cell,
+                                          conc_b[p], kj*r_b[p], lnk + lnr_b[p], ln1c_b[p])
+                acc[lane] = accel.fma(um, accel.fma(w_a[p], ug, w_b[p]), acc[lane])
+            q += 4
+        s = acc[0] + acc[1] + acc[2] + acc[3]  # simd_horizontal_sum
+
+        while q < nnode:
+            um = _nfw_um_nb(tab, lim0, inv_spacing, n_nodes, conc_a[q], kj*r_a[q], lnk + lnr_a[q], ln1c_a[q])
+            ug = um
+            if not same:
+                ug = _nfw_um_nb(tab, lim0, inv_spacing, n_nodes, conc_b[q], kj*r_b[q], lnk + lnr_b[q], ln1c_b[q])
+            s += um*(w_a[q]*ug + w_b[q])
+            q += 1
+
+        if not (s > 0):
+            return c
+        ln_coarse[c] = math.log(s)
+    return -1
+
+
+# ---------------------------------------------------------------------------
 # Normalized Fourier transform u(k|M) of the NFW profile truncated at
 # r_Delta (astro-ph/0206508 Eq. 81).
 #
@@ -3182,156 +3305,164 @@ def p_gm(k: float, a: float, ni: int) -> float:
                 dlnk = lim[nbin, 2]
                 lnk_first = lim[nbin, 0] - K_PAD*k_step*dlnk
 
-                for c in range(n_coarse):
-                    lnk = lnk_first + c*k_step*dlnk
-                    kj = math.exp(lnk)
-
-                    gm02 = 0.0
-                    # Sum um*(w1*ug + w0), using ug=um for equal concentrations.
-                    # Evaluate four nodes q, q+1, q+2, q+3 per step
-                    # (one per lane; nfw_um4 = nfw_um on each lane,
-                    # bitwise) into four-lane partial sums, added in a fixed lane
-                    # order (simd_horizontal_sum), then a scalar tail. The
-                    # summation order differs from the scalar loop's (last digits
-                    # of GM02) but never depends on the thread count (C lines 3067-3074).
-
-                    # k and ln k of this column in all four lanes (C lines 3076-3078)
-                    vk = simde.simde_mm256_set1_pd(kj)    # k
-                    vlnk = simde.simde_mm256_set1_pd(lnk)  # ln k
-
-                    # the four-lane partial sums of gm02, from zero (C lines 3080-3081)
-                    vgm02 = simde.simde_mm256_setzero_pd()
-
-                    # The four-node steps (C lines 3083-3192).
-                    q = 0
-                    if same_conc:
-                        while q <= nnode-4:
-                            # the four arguments of nfw_um at nodes q..q+3; scalar:
-                            #   nfw_um(conc_halo[q], kj*r_s[q], lnk + lnrs[q],
-                            #          ln1c_halo[q])
-
-                            # c, the halo concentrations of nodes q..q+3
-                            vconc_halo = simde.simde_mm256_loadu_pd(conc_halo[q:])
-
-                            # r_s of nodes q..q+3
-                            vrs_halo = simde.simde_mm256_loadu_pd(r_s[q:])
-
-                            # x = k r_s
-                            vkrs_halo = simde.simde_mm256_mul_pd(vk, vrs_halo)
-
-                            # ln r_s of nodes q..q+3
-                            vlnrs_halo = simde.simde_mm256_loadu_pd(lnrs[q:])
-
-                            # ln x = ln k + ln r_s
-                            vlnkrs_halo = simde.simde_mm256_add_pd(vlnk, vlnrs_halo)
-
-                            # ln(1 + c) of nodes q..q+3
-                            vln1c_halo = simde.simde_mm256_loadu_pd(ln1c_halo[q:])
-
-                            # um = u m(c) at nodes q..q+3
-                            vum = nfw_um4(vconc_halo, vkrs_halo, vlnkrs_halo,
-                                          vln1c_halo)
-
-                            # the weights of nodes q..q+3
-                            vw1 = simde.simde_mm256_loadu_pd(w1[q:])  # W1
-                            vw0 = simde.simde_mm256_loadu_pd(w0[q:])  # W0
-
-                            # scalar: gm02 += um*(w1[q]*um + w0[q])
-
-                            # W1 um + W0, fused: satellites at u_g = u, the central at 1
-                            vgal_weight = nfw_fmadd4(vw1, vum, vw0)
-
-                            # um (W1 um + W0) + gm02, lane by lane, fused
-                            vgm02 = nfw_fmadd4(vum, vgal_weight, vgm02)
-                            q += 4
-                    else:
-                        while q <= nnode-4:
-                            # the four arguments of nfw_um at nodes q..q+3, the halo
-                            # profile; scalar:
-                            #   nfw_um(conc_halo[q], kj*r_s[q], lnk + lnrs[q],
-                            #          ln1c_halo[q])
-
-                            # c, the halo concentrations of nodes q..q+3
-                            vconc_halo = simde.simde_mm256_loadu_pd(conc_halo[q:])
-
-                            # r_s of nodes q..q+3
-                            vrs_halo = simde.simde_mm256_loadu_pd(r_s[q:])
-
-                            # x = k r_s
-                            vkrs_halo = simde.simde_mm256_mul_pd(vk, vrs_halo)
-
-                            # ln r_s of nodes q..q+3
-                            vlnrs_halo = simde.simde_mm256_loadu_pd(lnrs[q:])
-
-                            # ln x = ln k + ln r_s
-                            vlnkrs_halo = simde.simde_mm256_add_pd(vlnk, vlnrs_halo)
-
-                            # ln(1 + c) of nodes q..q+3
-                            vln1c_halo = simde.simde_mm256_loadu_pd(ln1c_halo[q:])
-
-                            # um = u m(c) at nodes q..q+3
-                            vum = nfw_um4(vconc_halo, vkrs_halo, vlnkrs_halo,
-                                          vln1c_halo)
-
-                            # the same four arguments for the galaxy profile; scalar:
-                            #   nfw_um(conc_gal[q], kj*r_sg[q], lnk + lnrsg[q],
-                            #          ln1c_gal[q])
-
-                            # c_g, the galaxy concentrations of nodes q..q+3
-                            vconc_gal = simde.simde_mm256_loadu_pd(conc_gal[q:])
-
-                            # r_s,g of nodes q..q+3
-                            vrs_gal = simde.simde_mm256_loadu_pd(r_sg[q:])
-
-                            # k r_s,g
-                            vkrs_gal = simde.simde_mm256_mul_pd(vk, vrs_gal)
-
-                            # ln r_s,g of nodes q..q+3
-                            vlnrs_gal = simde.simde_mm256_loadu_pd(lnrsg[q:])
-
-                            # ln(k r_s,g) = ln k + ln r_s,g
-                            vlnkrs_gal = simde.simde_mm256_add_pd(vlnk, vlnrs_gal)
-
-                            # ln(1 + c_g) of nodes q..q+3
-                            vln1c_gal = simde.simde_mm256_loadu_pd(ln1c_gal[q:])
-
-                            # ug = u_g m(c_g) at nodes q..q+3
-                            vug = nfw_um4(vconc_gal, vkrs_gal, vlnkrs_gal,
-                                          vln1c_gal)
-
-                            # the weights of nodes q..q+3
-                            vw1 = simde.simde_mm256_loadu_pd(w1[q:])  # W1
-                            vw0 = simde.simde_mm256_loadu_pd(w0[q:])  # W0
-
-                            # scalar: gm02 += um*(w1[q]*ug + w0[q])
-
-                            # W1 ug + W0, fused: satellites at u_g, the central at 1
-                            vgal_weight = nfw_fmadd4(vw1, vug, vw0)
-
-                            # um (W1 ug + W0) + gm02, lane by lane, fused
-                            vgm02 = nfw_fmadd4(vum, vgal_weight, vgm02)
-                            q += 4
-
-                    # lane 0 + lane 1 + lane 2 + lane 3 of the partial sums (C lines 3194-3195)
-                    gm02 = basics.simd_horizontal_sum(vgm02)
-
-                    # scalar tail: nnode not a multiple of four (ug = um when
-                    # same_conc, as in the scalar path) (C lines 3197-3208)
-                    while q < nnode:
-                        um = nfw_um(conc_halo[q], kj*r_s[q],
-                                    lnk + lnrs[q], ln1c_halo[q])
-                        ug = um
-                        if not same_conc:
-                            ug = nfw_um(conc_gal[q], kj*r_sg[q],
-                                        lnk + lnrsg[q], ln1c_gal[q])
-                        gm02 += um*(w1[q]*ug + w0[q])
-                        q += 1
-
-                    # a 1-halo sum is a sum of positive terms; its log is splined (C lines 3210-3215)
-                    if not (gm02 > 0):
-                        log.log_fatal("non-positive 1-halo sum at ln k = %g", lnk)
+                if accel.USE_NUMBA:  # the Numba kernel of the loop below (accel.py)
+                    bad = _halo_1h_coarse_nb(nfw_.tab, nfw_.lim[0], nfw_.inv_spacing, nfw_.n_nodes, n_coarse, lnk_first,
+                                             k_step, dlnk, nnode, same_conc, conc_halo, r_s, lnrs, ln1c_halo, conc_gal,
+                                             r_sg, lnrsg, ln1c_gal, w1, w0, ln_coarse)
+                    if bad >= 0:
+                        log.log_fatal("non-positive 1-halo sum at ln k = %g", lnk_first + bad*k_step*dlnk)
                         raise SystemExit(1)
-                    ln_coarse[c] = math.log(gm02)
+                else:
+                    for c in range(n_coarse):
+                        lnk = lnk_first + c*k_step*dlnk
+                        kj = math.exp(lnk)
+
+                        gm02 = 0.0
+                        # Sum um*(w1*ug + w0), using ug=um for equal concentrations.
+                        # Evaluate four nodes q, q+1, q+2, q+3 per step
+                        # (one per lane; nfw_um4 = nfw_um on each lane,
+                        # bitwise) into four-lane partial sums, added in a fixed lane
+                        # order (simd_horizontal_sum), then a scalar tail. The
+                        # summation order differs from the scalar loop's (last digits
+                        # of GM02) but never depends on the thread count (C lines 3067-3074).
+
+                        # k and ln k of this column in all four lanes (C lines 3076-3078)
+                        vk = simde.simde_mm256_set1_pd(kj)    # k
+                        vlnk = simde.simde_mm256_set1_pd(lnk)  # ln k
+
+                        # the four-lane partial sums of gm02, from zero (C lines 3080-3081)
+                        vgm02 = simde.simde_mm256_setzero_pd()
+
+                        # The four-node steps (C lines 3083-3192).
+                        q = 0
+                        if same_conc:
+                            while q <= nnode-4:
+                                # the four arguments of nfw_um at nodes q..q+3; scalar:
+                                #   nfw_um(conc_halo[q], kj*r_s[q], lnk + lnrs[q],
+                                #          ln1c_halo[q])
+
+                                # c, the halo concentrations of nodes q..q+3
+                                vconc_halo = simde.simde_mm256_loadu_pd(conc_halo[q:])
+
+                                # r_s of nodes q..q+3
+                                vrs_halo = simde.simde_mm256_loadu_pd(r_s[q:])
+
+                                # x = k r_s
+                                vkrs_halo = simde.simde_mm256_mul_pd(vk, vrs_halo)
+
+                                # ln r_s of nodes q..q+3
+                                vlnrs_halo = simde.simde_mm256_loadu_pd(lnrs[q:])
+
+                                # ln x = ln k + ln r_s
+                                vlnkrs_halo = simde.simde_mm256_add_pd(vlnk, vlnrs_halo)
+
+                                # ln(1 + c) of nodes q..q+3
+                                vln1c_halo = simde.simde_mm256_loadu_pd(ln1c_halo[q:])
+
+                                # um = u m(c) at nodes q..q+3
+                                vum = nfw_um4(vconc_halo, vkrs_halo, vlnkrs_halo,
+                                              vln1c_halo)
+
+                                # the weights of nodes q..q+3
+                                vw1 = simde.simde_mm256_loadu_pd(w1[q:])  # W1
+                                vw0 = simde.simde_mm256_loadu_pd(w0[q:])  # W0
+
+                                # scalar: gm02 += um*(w1[q]*um + w0[q])
+
+                                # W1 um + W0, fused: satellites at u_g = u, the central at 1
+                                vgal_weight = nfw_fmadd4(vw1, vum, vw0)
+
+                                # um (W1 um + W0) + gm02, lane by lane, fused
+                                vgm02 = nfw_fmadd4(vum, vgal_weight, vgm02)
+                                q += 4
+                        else:
+                            while q <= nnode-4:
+                                # the four arguments of nfw_um at nodes q..q+3, the halo
+                                # profile; scalar:
+                                #   nfw_um(conc_halo[q], kj*r_s[q], lnk + lnrs[q],
+                                #          ln1c_halo[q])
+
+                                # c, the halo concentrations of nodes q..q+3
+                                vconc_halo = simde.simde_mm256_loadu_pd(conc_halo[q:])
+
+                                # r_s of nodes q..q+3
+                                vrs_halo = simde.simde_mm256_loadu_pd(r_s[q:])
+
+                                # x = k r_s
+                                vkrs_halo = simde.simde_mm256_mul_pd(vk, vrs_halo)
+
+                                # ln r_s of nodes q..q+3
+                                vlnrs_halo = simde.simde_mm256_loadu_pd(lnrs[q:])
+
+                                # ln x = ln k + ln r_s
+                                vlnkrs_halo = simde.simde_mm256_add_pd(vlnk, vlnrs_halo)
+
+                                # ln(1 + c) of nodes q..q+3
+                                vln1c_halo = simde.simde_mm256_loadu_pd(ln1c_halo[q:])
+
+                                # um = u m(c) at nodes q..q+3
+                                vum = nfw_um4(vconc_halo, vkrs_halo, vlnkrs_halo,
+                                              vln1c_halo)
+
+                                # the same four arguments for the galaxy profile; scalar:
+                                #   nfw_um(conc_gal[q], kj*r_sg[q], lnk + lnrsg[q],
+                                #          ln1c_gal[q])
+
+                                # c_g, the galaxy concentrations of nodes q..q+3
+                                vconc_gal = simde.simde_mm256_loadu_pd(conc_gal[q:])
+
+                                # r_s,g of nodes q..q+3
+                                vrs_gal = simde.simde_mm256_loadu_pd(r_sg[q:])
+
+                                # k r_s,g
+                                vkrs_gal = simde.simde_mm256_mul_pd(vk, vrs_gal)
+
+                                # ln r_s,g of nodes q..q+3
+                                vlnrs_gal = simde.simde_mm256_loadu_pd(lnrsg[q:])
+
+                                # ln(k r_s,g) = ln k + ln r_s,g
+                                vlnkrs_gal = simde.simde_mm256_add_pd(vlnk, vlnrs_gal)
+
+                                # ln(1 + c_g) of nodes q..q+3
+                                vln1c_gal = simde.simde_mm256_loadu_pd(ln1c_gal[q:])
+
+                                # ug = u_g m(c_g) at nodes q..q+3
+                                vug = nfw_um4(vconc_gal, vkrs_gal, vlnkrs_gal,
+                                              vln1c_gal)
+
+                                # the weights of nodes q..q+3
+                                vw1 = simde.simde_mm256_loadu_pd(w1[q:])  # W1
+                                vw0 = simde.simde_mm256_loadu_pd(w0[q:])  # W0
+
+                                # scalar: gm02 += um*(w1[q]*ug + w0[q])
+
+                                # W1 ug + W0, fused: satellites at u_g, the central at 1
+                                vgal_weight = nfw_fmadd4(vw1, vug, vw0)
+
+                                # um (W1 ug + W0) + gm02, lane by lane, fused
+                                vgm02 = nfw_fmadd4(vum, vgal_weight, vgm02)
+                                q += 4
+
+                        # lane 0 + lane 1 + lane 2 + lane 3 of the partial sums (C lines 3194-3195)
+                        gm02 = basics.simd_horizontal_sum(vgm02)
+
+                        # scalar tail: nnode not a multiple of four (ug = um when
+                        # same_conc, as in the scalar path) (C lines 3197-3208)
+                        while q < nnode:
+                            um = nfw_um(conc_halo[q], kj*r_s[q],
+                                        lnk + lnrs[q], ln1c_halo[q])
+                            ug = um
+                            if not same_conc:
+                                ug = nfw_um(conc_gal[q], kj*r_sg[q],
+                                            lnk + lnrsg[q], ln1c_gal[q])
+                            gm02 += um*(w1[q]*ug + w0[q])
+                            q += 1
+
+                        # a 1-halo sum is a sum of positive terms; its log is splined (C lines 3210-3215)
+                        if not (gm02 > 0):
+                            log.log_fatal("non-positive 1-halo sum at ln k = %g", lnk)
+                            raise SystemExit(1)
+                        ln_coarse[c] = math.log(gm02)
 
                 # The dense row (C lines 3218-3219).
                 ln_k_spline_upsample(ln_coarse, n_coarse, k_step, K_PAD, dlnk,
@@ -3703,81 +3834,89 @@ def p_gg(k: float, a: float, ni: int, nj: int) -> float:
                 dlnk = lim[nbin, 2]
                 lnk_first = lim[nbin, 0] - K_PAD*k_step*dlnk
 
-                for c in range(n_coarse):
-                    lnk = lnk_first + c*k_step*dlnk
-                    kj = math.exp(lnk)
-
-                    g02 = 0.0
-                    # Sum ug*(w2*ug + w1), four nodes q, q+1, q+2, q+3 per step
-                    # (one per lane; nfw_um4 = nfw_um on each lane,
-                    # bitwise) into four-lane partial sums, added in a fixed lane
-                    # order (simd_horizontal_sum), then a scalar tail (summation
-                    # order as in p_gm) (C lines 3587-3592)
-
-                    # k and ln k of this column in all four lanes (C lines 3594-3596)
-                    vk = simde.simde_mm256_set1_pd(kj)    # k
-                    vlnk = simde.simde_mm256_set1_pd(lnk)  # ln k
-
-                    # the four-lane partial sums of g02, from zero (C lines 3598-3599)
-                    vg02 = simde.simde_mm256_setzero_pd()
-
-                    # The four-node steps (C lines 3601-3640).
-                    q = 0
-                    while q <= nnode-4:
-                        # the four arguments of nfw_um at nodes q..q+3; scalar:
-                        #   nfw_um(conc_gal[q], kj*r_sg[q], lnk + lnrsg[q], ln1c_gal[q])
-
-                        # c_g, the galaxy concentrations of nodes q..q+3
-                        vconc_gal = simde.simde_mm256_loadu_pd(conc_gal[q:])
-
-                        # r_s,g of nodes q..q+3
-                        vrs_gal = simde.simde_mm256_loadu_pd(r_sg[q:])
-
-                        # k r_s,g
-                        vkrs_gal = simde.simde_mm256_mul_pd(vk, vrs_gal)
-
-                        # ln r_s,g of nodes q..q+3
-                        vlnrs_gal = simde.simde_mm256_loadu_pd(lnrsg[q:])
-
-                        # ln(k r_s,g) = ln k + ln r_s,g
-                        vlnkrs_gal = simde.simde_mm256_add_pd(vlnk, vlnrs_gal)
-
-                        # ln(1 + c_g) of nodes q..q+3
-                        vln1c_gal = simde.simde_mm256_loadu_pd(ln1c_gal[q:])
-
-                        # ug = u_g m(c_g) at nodes q..q+3
-                        vug = nfw_um4(vconc_gal, vkrs_gal, vlnkrs_gal,
-                                      vln1c_gal)
-
-                        # the weights of nodes q..q+3
-                        vw2 = simde.simde_mm256_loadu_pd(w2[q:])  # W2
-                        vw1 = simde.simde_mm256_loadu_pd(w1[q:])  # W1
-
-                        # scalar: g02 += ug*(w2[q]*ug + w1[q])
-
-                        # W2 ug + W1, fused: satellite pairs and central-satellite
-                        # pairs
-                        vpair_weight = nfw_fmadd4(vw2, vug, vw1)
-
-                        # ug (W2 ug + W1) + g02, lane by lane, fused
-                        vg02 = nfw_fmadd4(vug, vpair_weight, vg02)
-                        q += 4
-
-                    # lane 0 + lane 1 + lane 2 + lane 3 of the partial sums (C lines 3642-3643)
-                    g02 = basics.simd_horizontal_sum(vg02)
-
-                    # scalar tail: nnode not a multiple of four (C lines 3645-3650)
-                    while q < nnode:
-                        ug = nfw_um(conc_gal[q], kj*r_sg[q],
-                                    lnk + lnrsg[q], ln1c_gal[q])
-                        g02 += ug*(w2[q]*ug + w1[q])
-                        q += 1
-
-                    # a 1-halo sum is a sum of positive terms; its log is splined (C lines 3652-3657)
-                    if not (g02 > 0):
-                        log.log_fatal("non-positive 1-halo sum at ln k = %g", lnk)
+                if accel.USE_NUMBA:  # the Numba kernel of the loop below (accel.py), one profile (u_b = u_a)
+                    bad = _halo_1h_coarse_nb(nfw_.tab, nfw_.lim[0], nfw_.inv_spacing, nfw_.n_nodes, n_coarse, lnk_first,
+                                             k_step, dlnk, nnode, 1, conc_gal, r_sg, lnrsg, ln1c_gal, conc_gal, r_sg,
+                                             lnrsg, ln1c_gal, w2, w1, ln_coarse)
+                    if bad >= 0:
+                        log.log_fatal("non-positive 1-halo sum at ln k = %g", lnk_first + bad*k_step*dlnk)
                         raise SystemExit(1)
-                    ln_coarse[c] = math.log(g02)
+                else:
+                    for c in range(n_coarse):
+                        lnk = lnk_first + c*k_step*dlnk
+                        kj = math.exp(lnk)
+
+                        g02 = 0.0
+                        # Sum ug*(w2*ug + w1), four nodes q, q+1, q+2, q+3 per step
+                        # (one per lane; nfw_um4 = nfw_um on each lane,
+                        # bitwise) into four-lane partial sums, added in a fixed lane
+                        # order (simd_horizontal_sum), then a scalar tail (summation
+                        # order as in p_gm) (C lines 3587-3592)
+
+                        # k and ln k of this column in all four lanes (C lines 3594-3596)
+                        vk = simde.simde_mm256_set1_pd(kj)    # k
+                        vlnk = simde.simde_mm256_set1_pd(lnk)  # ln k
+
+                        # the four-lane partial sums of g02, from zero (C lines 3598-3599)
+                        vg02 = simde.simde_mm256_setzero_pd()
+
+                        # The four-node steps (C lines 3601-3640).
+                        q = 0
+                        while q <= nnode-4:
+                            # the four arguments of nfw_um at nodes q..q+3; scalar:
+                            #   nfw_um(conc_gal[q], kj*r_sg[q], lnk + lnrsg[q], ln1c_gal[q])
+
+                            # c_g, the galaxy concentrations of nodes q..q+3
+                            vconc_gal = simde.simde_mm256_loadu_pd(conc_gal[q:])
+
+                            # r_s,g of nodes q..q+3
+                            vrs_gal = simde.simde_mm256_loadu_pd(r_sg[q:])
+
+                            # k r_s,g
+                            vkrs_gal = simde.simde_mm256_mul_pd(vk, vrs_gal)
+
+                            # ln r_s,g of nodes q..q+3
+                            vlnrs_gal = simde.simde_mm256_loadu_pd(lnrsg[q:])
+
+                            # ln(k r_s,g) = ln k + ln r_s,g
+                            vlnkrs_gal = simde.simde_mm256_add_pd(vlnk, vlnrs_gal)
+
+                            # ln(1 + c_g) of nodes q..q+3
+                            vln1c_gal = simde.simde_mm256_loadu_pd(ln1c_gal[q:])
+
+                            # ug = u_g m(c_g) at nodes q..q+3
+                            vug = nfw_um4(vconc_gal, vkrs_gal, vlnkrs_gal,
+                                          vln1c_gal)
+
+                            # the weights of nodes q..q+3
+                            vw2 = simde.simde_mm256_loadu_pd(w2[q:])  # W2
+                            vw1 = simde.simde_mm256_loadu_pd(w1[q:])  # W1
+
+                            # scalar: g02 += ug*(w2[q]*ug + w1[q])
+
+                            # W2 ug + W1, fused: satellite pairs and central-satellite
+                            # pairs
+                            vpair_weight = nfw_fmadd4(vw2, vug, vw1)
+
+                            # ug (W2 ug + W1) + g02, lane by lane, fused
+                            vg02 = nfw_fmadd4(vug, vpair_weight, vg02)
+                            q += 4
+
+                        # lane 0 + lane 1 + lane 2 + lane 3 of the partial sums (C lines 3642-3643)
+                        g02 = basics.simd_horizontal_sum(vg02)
+
+                        # scalar tail: nnode not a multiple of four (C lines 3645-3650)
+                        while q < nnode:
+                            ug = nfw_um(conc_gal[q], kj*r_sg[q],
+                                        lnk + lnrsg[q], ln1c_gal[q])
+                            g02 += ug*(w2[q]*ug + w1[q])
+                            q += 1
+
+                        # a 1-halo sum is a sum of positive terms; its log is splined (C lines 3652-3657)
+                        if not (g02 > 0):
+                            log.log_fatal("non-positive 1-halo sum at ln k = %g", lnk)
+                            raise SystemExit(1)
+                        ln_coarse[c] = math.log(g02)
 
                 # The dense row (C lines 3660-3661).
                 ln_k_spline_upsample(ln_coarse, n_coarse, k_step, K_PAD, dlnk,

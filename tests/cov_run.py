@@ -7,7 +7,9 @@ read-only checkouts, on either module, with the adapter's survey replaced by the
 challenge's n(z) and biases, the cosmology of a parameter file). The forecast requires massless
 neutrinos (mnu = 0), unlike the challenge (mnu = 0.06 eV).
 
-COV_LOW=1 selects LOW, a coarse setting for both codes.
+COV_LOW=1 selects LOW, a coarse setting for both codes. The Python's parallel kernels run on
+PYCOSMOLIKE_THREADS threads (pycosmolike.legacy.accel; by default accel.DEFAULT_THREADS), with Numba's
+threading layer chosen by NUMBA_THREADING_LAYER (tbb, omp, or workqueue); the C's, on OMP_NUM_THREADS.
 
 Usage: python cov_run.py <c:VARIANT|py> <params.json> <out.npz> [rows]
   rows: optional "i0:i1", to measure only those observables (rows of the (probe, A, B) table,
@@ -68,7 +70,17 @@ def main(which, par_file, out, rows=None):
     t2 = time.time()
     arrays = {k: np.asarray(v) for k, v in res.items() if isinstance(v, np.ndarray)}
     np.savez(out, **arrays)
-    print(f"{which}: setup {t1-t0:.1f} s, covariance {t2-t1:.1f} s; saved {sorted(arrays)} -> {out}",
+    threads = ""
+    if which == "py":
+        from pycosmolike.legacy import accel
+        if accel.HAVE_NUMBA:
+            import numba
+            try:
+                layer = numba.threading_layer()
+            except ValueError:  # no parallel kernel ran
+                layer = "none"
+            threads = f" ({numba.get_num_threads()} threads, layer {layer})"
+    print(f"{which}: setup {t1-t0:.1f} s, covariance {t2-t1:.1f} s{threads}; saved {sorted(arrays)} -> {out}",
           flush=True)
     os._exit(0)
 

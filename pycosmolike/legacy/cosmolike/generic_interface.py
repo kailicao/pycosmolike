@@ -19,10 +19,11 @@ import math
 import random
 import re
 import sys
+import warnings
 from errno import ERANGE
 import numpy as np
-from pycosmolike import settings
-from pycosmolike.legacy import log, omp
+from pycosmolike import npyio, settings
+from pycosmolike.legacy import accel, log, omp
 from pycosmolike.legacy.cosmolike import baryons, basics, cosmo2D, cosmo3D, IA, redshift_spline, structs
 
 
@@ -923,6 +924,7 @@ def add_calib_and_set_mask_X_N(N: int, M: int, P: int, dv: np.ndarray, start: in
 
     # gs: the point mass (real space, P = 1), then one calibration factor (header lines 1123-1145).
     elif 1 == M:
+        theta_once = None
         if 1 == structs.like.probe[structs.PROBE_GS]:
             for nz in range(structs.tomo.ggl_Npowerspectra):
                 zs = redshift_spline.ZS(nz)
@@ -932,7 +934,12 @@ def add_calib_and_set_mask_X_N(N: int, M: int, P: int, dv: np.ndarray, start: in
                         if 0 == N and 1 == P:
                             # rebuilds the full theta grid once per unmasked
                             # (pair, bin) entry - the innermost loop of the block
-                            theta = compute_binning_real_space()
+                            if accel.USE_NUMBA:  # Not in the C: the same grid, built once (the function is pure)
+                                if theta_once is None:
+                                    theta_once = compute_binning_real_space()
+                                theta = theta_once
+                            else:
+                                theta = compute_binning_real_space()
                             zl = redshift_spline.ZL(nz)
                             dv[index] += PointMass.get_instance().get_pm(zl, zs, theta[i])
                         dv[index] *= (1.0+structs.nuisance.shear_calibration_m[zs])
@@ -1092,6 +1099,14 @@ def compute_X_N_masked(N: int, M: int, dv: np.ndarray, start: int) -> None:
                                                        structs.tomo.shear_Npowerspectra,
                                                        out_EE,
                                                        out_BB)
+                # Not in the C: settings.cosmolike_version "dc1" reads the C_ss table, interpolated in ln l,
+                # at each multipole, as the June 2025 Fourier assembly did (core 05937ea, "small updates and
+                # bug fixes from YZ and JX cosmolike_core (SBU-cosmo org)," Apr 1, 2026, made it exact).
+                if settings.is_dc1():
+                    for nz in range(structs.tomo.shear_Npowerspectra):
+                        for i in range(structs.like.Ncl):
+                            out_EE[nz, i] = cosmo2D.C_ss_tomo_limber(structs.like.ell[i], redshift_spline.Z1(nz),
+                                                                     redshift_spline.Z2(nz), 1)
 
                 # `cosmolike/generic_interface.hpp`, known limitation 1: entries at l >= like.lmax_shear keep theory 0
                 # where the mask is 1.
@@ -1126,6 +1141,14 @@ def compute_X_N_masked(N: int, M: int, dv: np.ndarray, start: int) -> None:
                                                            Nlen[N],
                                                            structs.tomo.ggl_Npowerspectra,
                                                            out)
+                    # Not in the C: settings.cosmolike_version "dc1" reads the C_gs table, interpolated in ln l,
+                    # at each multipole, as the June 2025 Fourier assembly did (core 05937ea, "small updates and
+                    # bug fixes from YZ and JX cosmolike_core (SBU-cosmo org)," Apr 1, 2026, made it exact).
+                    if settings.is_dc1():
+                        for nz in range(structs.tomo.ggl_Npowerspectra):
+                            for i in range(Nlen[N]):
+                                out[nz, i] = cosmo2D.C_gs_tomo_limber(structs.like.ell[i], redshift_spline.ZL(nz),
+                                                                      redshift_spline.ZS(nz))
                 else:
                     cosmo2D.C_gs_tomo_ells(structs.like.ell,
                                            Nlen[N],
@@ -1154,6 +1177,13 @@ def compute_X_N_masked(N: int, M: int, dv: np.ndarray, start: int) -> None:
                                                            Nlen[N],
                                                            structs.tomo.clustering_Npowerspectra,
                                                            out)
+                    # Not in the C: settings.cosmolike_version "dc1" reads the C_gg table, interpolated in ln l,
+                    # at each multipole, as the June 2025 Fourier assembly did (core 05937ea, "small updates and
+                    # bug fixes from YZ and JX cosmolike_core (SBU-cosmo org)," Apr 1, 2026, made it exact).
+                    if settings.is_dc1():
+                        for nz in range(structs.tomo.clustering_Npowerspectra):
+                            for i in range(Nlen[N]):
+                                out[nz, i] = cosmo2D.C_gg_tomo_limber(structs.like.ell[i], nz, nz)
                 else:
                     cosmo2D.C_gg_tomo_ells(structs.like.ell,
                                            Nlen[N],
@@ -1707,6 +1737,8 @@ def parse_double_or_throw(tok: str) -> float:
 # inside the OpenMP loop, where an uncaught throw terminates the process.
 # ---------------------------------------------------------------------------
 _read_table_space = " \t\n\v\f\r"  # boost::trim's whitespace (std::isspace in the C locale)
+_READ_TABLE_VERSION = 1  # not in the C: the version of read_table's binary copies (pycosmolike/npyio.py),
+#                         raised when its parsing changes
 
 
 def read_table(file_name: str) -> np.ndarray:
@@ -1720,6 +1752,9 @@ def read_table(file_name: str) -> np.ndarray:
     Parameters: file_name, the path of the ASCII table.
     Returns: an (nrows x ncols) array of the parsed values.
     """
+    if npyio.active():  # the NPY path (not in the C): the table from its binary copy, or parsed below and copied
+        return npyio.cached_table("read_table", _READ_TABLE_VERSION, file_name, read_table)
+
     # The file opened (C lines 188-192).
     try:
         input_file = open(file_name, "r", encoding="latin-1", newline="")
@@ -1738,6 +1773,11 @@ def read_table(file_name: str) -> np.ndarray:
     if len(tmp) == 0:
         log.spdlog_critical("{}: file {} is empty", "read_table", file_name)
         raise SystemExit(1)
+
+    if accel.USE_NUMBA:  # the fast path (not in the C): the same values for a plain numeric table, or None
+        result = _read_table_fast(tmp)
+        if result is not None:
+            return result
 
     # --------------------------------------------------------
     # Second: Split file into lines
@@ -1805,6 +1845,118 @@ def read_table(file_name: str) -> np.ndarray:
             result[i, j] = parse_double_or_throw(words[j])
 
     return result
+
+
+def _fill_table_checked(table: np.ndarray, nk: int, nz: int, io_log10k: np.ndarray | None, io_z: np.ndarray | None,
+                        io_lnP: np.ndarray) -> bool:
+    """Not in the C: the setters' copy of a ln P table (set_linear_power_spectrum, set_non_linear_power_spectrum,
+    set_linear_power_spectrum_cb) as array operations, the same values: table[i][j] = io_lnP[i*nz + j], and with the
+    axes, table[i][nz] = io_log10k[i], table[nk][j] = io_z[j]. Returns False, writing nothing, when an input holds a
+    NaN, which the setters' loops then report.
+    """
+    lnP = np.asarray(io_lnP)[:nk*nz]
+    if (np.any(np.isnan(lnP)) or (io_log10k is not None and np.any(np.isnan(np.asarray(io_log10k)[:nk])))
+            or (io_z is not None and np.any(np.isnan(np.asarray(io_z)[:nz])))):
+        return False
+    if io_log10k is not None:
+        table[:nk, nz] = np.asarray(io_log10k)[:nk]
+    if io_z is not None:
+        table[nk, :nz] = np.asarray(io_z)[:nz]
+    table[:nk, :nz] = lnP.reshape(nk, nz)
+    return True
+
+
+_read_table_fast_chars = b"0123456789.eE+- \t\n"
+
+
+def _read_table_fast(text: str) -> np.ndarray | None:
+    """Not in the C: read_table's result for a plain numeric table, parsed by NumPy in one call instead of token by
+    token, or None when the text is not one, and read_table then parses it as the C++ does.
+
+    Taken only when every line that is not a comment (a line whose first character is #) holds nothing but decimal
+    numbers ([0-9.eE+-]) separated by spaces and tabs, no line is blank but for spaces and tabs, and every line has
+    the first line's number of fields; NumPy's parser (np.fromstring) must then read exactly that many values, all
+    finite. For such a text read_table's tokens are the same, each one a whole decimal literal that strtod consumes
+    entirely, and both parsers round correctly, so the values are the same (checked value by value on the data
+    challenge's tables, tests/test_kernels.py); anything else (garbage after a number, overflow, NaN, other
+    whitespace) goes to the plain path, which reads or rejects it as the C++ does.
+
+    text: the file's contents, as read_table reads them. Returns the (nrows x ncols) table, or None.
+    """
+    # The comment lines (a # at the start of a line, after read_table's strip of tabs and spaces) cut out; a # anywhere
+    # else is left to the plain path.
+    text = text.strip("\t ").strip("\n")
+    if "#" in text:
+        pieces = []
+        pos = 0  # start of the text not yet kept
+        hit = text.find("#")
+        while hit >= 0:
+            if hit > 0 and text[hit - 1] != "\n":
+                return None
+            end = text.find("\n", hit)
+            pieces.append(text[pos:hit])
+            pos = len(text) if end < 0 else end + 1
+            hit = text.find("#", pos)
+        pieces.append(text[pos:])
+        text = "".join(pieces)
+    data = text.encode("latin-1")
+    del text
+    if len(data) == 0 or data.translate(None, _read_table_fast_chars):
+        return None
+
+    # The fields of each line counted in one pass (a Numba kernel), then NumPy's parser over the whole text.
+    nrows, ncols = _read_table_fields_nb(np.frombuffer(data, dtype=np.uint8))
+    if nrows <= 0:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            values = np.fromstring(data, dtype=np.float64, sep=" ")
+    except ValueError:  # NumPy stops at a field it cannot read whole (garbage after a number)
+        return None
+    if values.size != nrows*ncols or not np.all(np.isfinite(values)):
+        return None
+    return values.reshape(nrows, ncols)
+
+
+@accel.njit
+def _read_table_fields_nb(b):
+    """The rows and columns of a table of fields separated by spaces and tabs, lines by newlines, for
+    _read_table_fast: (nrows, ncols) when every line that is not empty has the first such line's number of fields,
+    else (-1, -1) (also for a line of spaces and tabs only, which read_table would keep and reject).
+
+    Parameters: b, the text's bytes (uint8). Returns: (nrows, ncols).
+    """
+    nrows = 0
+    ncols = -1
+    fields = 0
+    chars = 0
+    blank = True  # the previous character is a space, a tab, or a newline (or the text starts)
+    for i in range(b.size + 1):
+        c = b[i] if i < b.size else 10
+        if c == 10:
+            if chars > 0:
+                if fields == 0:
+                    return -1, -1
+                if ncols < 0:
+                    ncols = fields
+                elif fields != ncols:
+                    return -1, -1
+                nrows += 1
+            fields = 0
+            chars = 0
+            blank = True
+        elif c == 32 or c == 9:
+            chars += 1
+            blank = True
+        else:
+            chars += 1
+            if blank:
+                fields += 1
+            blank = False
+    if nrows == 0:
+        return -1, -1
+    return nrows, ncols
 
 
 # C++'s std::stoi, as get_baryon_sim_name_and_tag uses it: leading whitespace, an optional sign, and the digits that
@@ -4015,11 +4167,14 @@ def set_distances(io_z: np.ndarray, io_chi: np.ndarray) -> None:
             structs.cosmology.chi = None
         structs.cosmology.chi = basics.malloc2d(2, structs.cosmology.chi_nz)
 
-        structs.cosmology.chi_z_nseg = basics.detect_uniform_segments(
-            io_z, structs.cosmology.chi_nz, 1e-9, structs.MAX_GRID_SEGMENTS,
-            structs.cosmology.chi_z_seg_start, structs.cosmology.chi_z_seg_len,
-            structs.cosmology.chi_z_seg_xmin, structs.cosmology.chi_z_seg_inv_dx,
-            "chi z")
+        # Not in 3ab49b0: under cosmolike_version "dc1", no segments and no bucket index (below), since chi_all and
+        # a_chi bisect as the June 2025 code did, which accepts the 2025 likelihoods' grid with z = 3.0 repeated.
+        if not settings.is_dc1():
+            structs.cosmology.chi_z_nseg = basics.detect_uniform_segments(
+                io_z, structs.cosmology.chi_nz, 1e-9, structs.MAX_GRID_SEGMENTS,
+                structs.cosmology.chi_z_seg_start, structs.cosmology.chi_z_seg_len,
+                structs.cosmology.chi_z_seg_xmin, structs.cosmology.chi_z_seg_inv_dx,
+                "chi z")
 
         # OpenMP: parallel for over i (C line 2599). The fill, with its NaN scan (C lines 2600-2607).
         for i in range(structs.cosmology.chi_nz):
@@ -4030,7 +4185,11 @@ def set_distances(io_z: np.ndarray, io_chi: np.ndarray) -> None:
             structs.cosmology.chi[1, i] = io_chi[i]
 
         # a_chi's bracket lookup (cosmo3D.c), and a new key (C lines 2608-2610).
-        cosmo3D.set_chi_bucket_index()
+        if settings.is_dc1():
+            structs.cosmology.chi_bucket = None
+            structs.cosmology.chi_nbucket = 0
+        else:
+            cosmo3D.set_chi_bucket_index()
         structs.cosmology.random = RandomNumber.get_instance().get()
     log.spdlog_debug("{}: Ends", "set_distances")
 
@@ -4055,6 +4214,39 @@ def set_distances(io_z: np.ndarray, io_chi: np.ndarray) -> None:
 # Validation: equal input sizes and at least five nodes (the stencil's
 # width), else critical() + exit(1); NaN entries abort inside the fill.
 # ---------------------------------------------------------------------------
+@accel.njit
+def _set_growth_rate_nb(G_nz, stencil_width, zgrid, ggrid, f):
+    """Numba kernel of set_growth's loop that fills the growth rate f = 1 - (1 + z) dG/dz / G at each node from the
+    five-point Lagrange derivative of G, in the plain loop's operations and order.
+
+    Parameters: G_nz, stencil_width; zgrid, ggrid [G_nz]: rows 0 and 1 of cosmology.G; f [G_nz]: row 2, written.
+    Returns: nothing.
+    """
+    for i in range(G_nz):
+        first = i - 2
+        if first < 0:
+            first = 0
+        if first > G_nz - stencil_width:
+            first = G_nz - stencil_width
+        zi = zgrid[i]
+        dGdz = 0.0
+        for node in range(first, first+stencil_width):
+            weight = 0.0
+            for skip in range(first, first+stencil_width):
+                if skip == node:
+                    continue
+                term = 1.0/(zgrid[node] - zgrid[skip])
+                for other in range(first, first+stencil_width):
+                    if other == node:
+                        continue
+                    if other == skip:
+                        continue
+                    term *= (zi - zgrid[other])/(zgrid[node] - zgrid[other])
+                weight += term
+            dGdz += weight*ggrid[node]
+        f[i] = 1.0 - (1.0 + zi)*dGdz/ggrid[i]
+
+
 def set_growth(io_z: np.ndarray, io_G: np.ndarray) -> None:
     """Install G(z) in cosmology.G (row 0 z, row 1 G, with D = G a), fill row 2 with the growth rate f from the
     five-point Lagrange derivative of G, and redraw cosmology.random when z or G changed.
@@ -4167,7 +4359,9 @@ def set_growth(io_z: np.ndarray, io_G: np.ndarray) -> None:
 
         # OpenMP: parallel for over i (C line 2745). The window of each node: two nodes below i when possible, slid
         # inward at the two ends of the table (C lines 2746-2756).
-        for i in range(structs.cosmology.G_nz):
+        if accel.USE_NUMBA:  # the Numba kernel of the loop below (accel.py)
+            _set_growth_rate_nb(structs.cosmology.G_nz, stencil_width, zgrid, ggrid, structs.cosmology.G[2])
+        for i in range(0 if accel.USE_NUMBA else structs.cosmology.G_nz):
             first = i - 2
             if first < 0:
                 first = 0
@@ -4326,19 +4520,23 @@ def set_linear_power_spectrum(io_log10k: np.ndarray, io_z: np.ndarray, io_lnP: n
 
         # OpenMP: parallel region with three `for nowait` loops (C lines 2903-2928): the log10k column, the z row,
         # and the values (collapse(2)), each with its NaN scan.
-        for i in range(structs.cosmology.lnPL_nk):
-            if math.isnan(io_log10k[i]):
-                log.spdlog_critical("{}: {}", fname, errnanit); raise SystemExit(1)
-            structs.cosmology.lnPL[i, structs.cosmology.lnPL_nz] = io_log10k[i]
-        for j in range(structs.cosmology.lnPL_nz):
-            if math.isnan(io_z[j]):
-                log.spdlog_critical("{}: {}", fname, errnanit); raise SystemExit(1)
-            structs.cosmology.lnPL[structs.cosmology.lnPL_nk, j] = io_z[j]
-        for i in range(structs.cosmology.lnPL_nk):
-            for j in range(structs.cosmology.lnPL_nz):
-                if math.isnan(io_lnP[i * structs.cosmology.lnPL_nz + j]):
+        if accel.USE_NUMBA and _fill_table_checked(structs.cosmology.lnPL, structs.cosmology.lnPL_nk,
+                                                   structs.cosmology.lnPL_nz, io_log10k, io_z, io_lnP):
+            pass  # the three loops below as array operations (no NaN; else the loops report it)
+        else:
+            for i in range(structs.cosmology.lnPL_nk):
+                if math.isnan(io_log10k[i]):
                     log.spdlog_critical("{}: {}", fname, errnanit); raise SystemExit(1)
-                structs.cosmology.lnPL[i, j] = io_lnP[i * structs.cosmology.lnPL_nz + j]
+                structs.cosmology.lnPL[i, structs.cosmology.lnPL_nz] = io_log10k[i]
+            for j in range(structs.cosmology.lnPL_nz):
+                if math.isnan(io_z[j]):
+                    log.spdlog_critical("{}: {}", fname, errnanit); raise SystemExit(1)
+                structs.cosmology.lnPL[structs.cosmology.lnPL_nk, j] = io_z[j]
+            for i in range(structs.cosmology.lnPL_nk):
+                for j in range(structs.cosmology.lnPL_nz):
+                    if math.isnan(io_lnP[i * structs.cosmology.lnPL_nz + j]):
+                        log.spdlog_critical("{}: {}", fname, errnanit); raise SystemExit(1)
+                    structs.cosmology.lnPL[i, j] = io_lnP[i * structs.cosmology.lnPL_nz + j]
 
         # the P_cb table of the replaced spectrum (structs.h: installed as a
         # pair with lnPL, after it); a new key (C lines 2929-2936)
@@ -4434,11 +4632,14 @@ def set_linear_power_spectrum_cb(io_log10k: np.ndarray, io_z: np.ndarray, io_lnP
         if structs.cosmology.lnPL_cb is None:
             structs.cosmology.lnPL_cb = basics.malloc2d(nk, nz)
         # OpenMP: parallel for collapse(2) over i, j (C line 3029).
-        for i in range(nk):
-            for j in range(nz):
-                if math.isnan(io_lnP[i*nz + j]):
-                    log.spdlog_critical("{}: {}", fname, errnanit); raise SystemExit(1)
-                structs.cosmology.lnPL_cb[i, j] = io_lnP[i*nz + j]
+        if accel.USE_NUMBA and _fill_table_checked(structs.cosmology.lnPL_cb, nk, nz, None, None, io_lnP):
+            pass  # the loop below as one array operation (no NaN; else the loop reports it)
+        else:
+            for i in range(nk):
+                for j in range(nz):
+                    if math.isnan(io_lnP[i*nz + j]):
+                        log.spdlog_critical("{}: {}", fname, errnanit); raise SystemExit(1)
+                    structs.cosmology.lnPL_cb[i, j] = io_lnP[i*nz + j]
         structs.cosmology.random = RandomNumber.get_instance().get()
 
     log.spdlog_debug("{}: {}", fname, errends)
@@ -4585,19 +4786,23 @@ def set_non_linear_power_spectrum(io_log10k: np.ndarray, io_z: np.ndarray, io_ln
 
         # OpenMP: parallel region with three `for nowait` loops (C lines 3172-3197): the log10k column, the z row,
         # and the values (collapse(2)), each with its NaN scan.
-        for i in range(structs.cosmology.lnP_nk):
-            if math.isnan(io_log10k[i]):
-                log.spdlog_critical("{}: {}", fname, errnanit); raise SystemExit(1)
-            structs.cosmology.lnP[i, structs.cosmology.lnP_nz] = io_log10k[i]
-        for j in range(structs.cosmology.lnP_nz):
-            if math.isnan(io_z[j]):
-                log.spdlog_critical("{}: {}", fname, errnanit); raise SystemExit(1)
-            structs.cosmology.lnP[structs.cosmology.lnP_nk, j] = io_z[j]
-        for i in range(structs.cosmology.lnP_nk):
-            for j in range(structs.cosmology.lnP_nz):
-                if math.isnan(io_lnP[i * structs.cosmology.lnP_nz + j]):
+        if accel.USE_NUMBA and _fill_table_checked(structs.cosmology.lnP, structs.cosmology.lnP_nk,
+                                                   structs.cosmology.lnP_nz, io_log10k, io_z, io_lnP):
+            pass  # the three loops below as array operations (no NaN; else the loops report it)
+        else:
+            for i in range(structs.cosmology.lnP_nk):
+                if math.isnan(io_log10k[i]):
                     log.spdlog_critical("{}: {}", fname, errnanit); raise SystemExit(1)
-                structs.cosmology.lnP[i, j] = io_lnP[i * structs.cosmology.lnP_nz + j]
+                structs.cosmology.lnP[i, structs.cosmology.lnP_nz] = io_log10k[i]
+            for j in range(structs.cosmology.lnP_nz):
+                if math.isnan(io_z[j]):
+                    log.spdlog_critical("{}: {}", fname, errnanit); raise SystemExit(1)
+                structs.cosmology.lnP[structs.cosmology.lnP_nk, j] = io_z[j]
+            for i in range(structs.cosmology.lnP_nk):
+                for j in range(structs.cosmology.lnP_nz):
+                    if math.isnan(io_lnP[i * structs.cosmology.lnP_nz + j]):
+                        log.spdlog_critical("{}: {}", fname, errnanit); raise SystemExit(1)
+                    structs.cosmology.lnP[i, j] = io_lnP[i * structs.cosmology.lnP_nz + j]
 
         # A new key (C line 3198).
         structs.cosmology.random = RandomNumber.get_instance().get()
@@ -5798,6 +6003,10 @@ IP.set_data = IP_set_data
 # then compaction of covariance and inverse into the ndata_sqzd_ square
 # matrices. Sets is_inv_cov_set_.
 # ---------------------------------------------------------------------------
+_SET_INV_COV_VERSION = 1  # not in the C: the version of IP_set_inv_cov's cached inverses (pycosmolike/npyio.py),
+#                           raised when its inversion or its checks change
+
+
 def IP_set_inv_cov(self: "IP", cov_filename: str) -> None:
     """Read, mask, check, and invert the covariance (through its correlation matrix), apply the Hartlap factor to
     the kk block when band powers are configured, and fill the squeezed covariance and inverse.
@@ -5824,7 +6033,10 @@ def IP_set_inv_cov(self: "IP", cov_filename: str) -> None:
     self.inv_cov_masked_sqzd_ = np.empty((self.ndata_sqzd_, self.ndata_sqzd_))
 
     # The entries by column layout; off-diagonal entries masked and mirrored (C lines 4490-4548).
-    if table.shape[1] == 3:
+    if (accel.USE_NUMBA and table.shape[1] in (3, 4, 10)
+            and _set_inv_cov_fill_nb(table, int(table.shape[1]), self.mask_, structs.like.Ndata, self.cov_masked_)):
+        pass  # the Numba kernel of the three loops below (accel.py): done
+    elif table.shape[1] == 3:
         # OpenMP: parallel for over i, schedule(static) (C line 4494)
         for i in range(int(table.shape[0])):
             j = int(table[i, 0])
@@ -5908,46 +6120,70 @@ def IP_set_inv_cov(self: "IP", cov_filename: str) -> None:
                                     fname, self.cov_masked_[i, i], i)
                 raise SystemExit(1)
 
-        # The positivity check also runs on the correlation matrix: raw
-        # eigenvalues carry round-off of order 1e-16 times the largest
-        # eigenvalue, which crosses zero exactly when the scales are mixed (C lines 4597-4610).
-        sigma = np.sqrt(np.diag(self.cov_masked_))
-        sigma_pair = np.outer(sigma, sigma)  # sigma*sigma.t()
-        corr = self.cov_masked_/sigma_pair  # element-wise, as Armadillo's Mat / Mat
-        eigvals = np.linalg.eigvalsh(corr)  # arma::eig_sym: the eigenvalues, ascending
-        for i in range(self.ndata_):
-            if not (eigvals[i] > 0.0):
-                log.spdlog_critical("{}: masked correlation matrix not positive definite "
-                                    "(eigenvalue {} = {})", fname, i, eigvals[i])
-                raise SystemExit(1)
+        # Not in the C: on the NPY path, the inverse computed by an earlier setup from the same masked covariance
+        # (with the same linear algebra; pycosmolike/npyio.py, load_inverse) is loaded, and the eigenvalue
+        # check, the solve, and the residual check below are skipped. This is safe because a copy is written only
+        # after those checks have passed on exactly this matrix (its bytes are in the copy's key) and the loaded
+        # inverse is the computed one bit for bit (its SHA-256 is checked); the text path always computes, as the
+        # C++ does.
+        inv_copy = None
+        cached = None
+        if npyio.mode == "npy":
+            inv_copy = npyio.inverse_path("set_inv_cov", _SET_INV_COV_VERSION, self.cov_masked_)
+            cached = npyio.load_inverse(inv_copy, self.cov_masked_.shape, "set_inv_cov")
+        if cached is not None:
+            self.inv_cov_masked_ = cached
+        else:
+            # The positivity check also runs on the correlation matrix: raw
+            # eigenvalues carry round-off of order 1e-16 times the largest
+            # eigenvalue, which crosses zero exactly when the scales are mixed (C lines 4597-4610).
+            sigma = np.sqrt(np.diag(self.cov_masked_))
+            sigma_pair = np.outer(sigma, sigma)  # sigma*sigma.t()
+            corr = self.cov_masked_/sigma_pair  # element-wise, as Armadillo's Mat / Mat
+            eigvals = np.linalg.eigvalsh(corr)  # arma::eig_sym: the eigenvalues, ascending
+            for i in range(self.ndata_):
+                if not (eigvals[i] > 0.0):
+                    log.spdlog_critical("{}: masked correlation matrix not positive definite "
+                                        "(eigenvalue {} = {})", fname, i, eigvals[i])
+                    raise SystemExit(1)
 
-        # Solve R X = I: each column of X is the solution for one unit
-        # vector on the right-hand side, so X is R^-1. A wrong inverse would
-        # change every chi2; stop here if the residual exceeds tolerance (C lines 4612-4627).
-        # arma::solve returns false on failure; np.linalg.solve raises LinAlgError instead, only for an exactly
-        # singular matrix (Armadillo may first try an approximate solution); the residual check catches a poor inverse.
-        ident = np.eye(self.ndata_, self.ndata_)
-        inv_corr = np.empty((0, 0))
-        try:
-            inv_corr = np.linalg.solve(corr, ident)
-            solved = True
-        except np.linalg.LinAlgError:
-            solved = False
-        if not solved:
-            log.spdlog_critical("{}: inversion of the masked correlation matrix failed",
-                                fname)
-            raise SystemExit(1)
-        residual = np.abs(corr @ inv_corr - ident).max()
-        if not (residual < 1.0e-8):
-            log.spdlog_critical("{}: the inverse of the masked correlation matrix is wrong "
-                                "(max |R R^-1 - I| = {})", fname, residual)
-            raise SystemExit(1)
-        self.inv_cov_masked_ = inv_corr/sigma_pair
+            # Solve R X = I: each column of X is the solution for one unit
+            # vector on the right-hand side, so X is R^-1. A wrong inverse would
+            # change every chi2; stop here if the residual exceeds tolerance (C lines 4612-4627).
+            # arma::solve returns false on failure; np.linalg.solve raises LinAlgError instead, only for an exactly
+            # singular matrix (Armadillo may first try an approximate solution); the residual check catches a poor
+            # inverse.
+            ident = np.eye(self.ndata_, self.ndata_)
+            inv_corr = np.empty((0, 0))
+            try:
+                inv_corr = np.linalg.solve(corr, ident)
+                solved = True
+            except np.linalg.LinAlgError:
+                solved = False
+            if not solved:
+                log.spdlog_critical("{}: inversion of the masked correlation matrix failed",
+                                    fname)
+                raise SystemExit(1)
+            residual = np.abs(corr @ inv_corr - ident).max()
+            if not (residual < 1.0e-8):
+                log.spdlog_critical("{}: the inverse of the masked correlation matrix is wrong "
+                                    "(max |R R^-1 - I| = {})", fname, residual)
+                raise SystemExit(1)
+            self.inv_cov_masked_ = inv_corr/sigma_pair
+            if inv_copy is not None:  # not in the C: the checks passed, so the inverse is kept (above)
+                npyio.save_inverse(inv_copy, self.inv_cov_masked_, "set_inv_cov")
 
     # apply mask again to make sure numerical errors in matrix inversion don't
     # cause problems. Also, set diagonal elements corresponding to datavector
     # elements outside mask to 0, so that they don't contribute to chi2 (C lines 4631-4641)
     # OpenMP: parallel for over i, schedule(static) (C line 4634)
+    if accel.USE_NUMBA:  # the Numba kernel of this loop and the next (accel.py)
+        if not _set_inv_cov_masks_nb(self.ndata_, self.mask_, self.index_sqzd_, self.cov_masked_,
+                                     self.inv_cov_masked_, self.cov_masked_sqzd_, self.inv_cov_masked_sqzd_):
+            log.spdlog_critical("{}: {} mask operation", fname, errleii); raise SystemExit(1)
+        self.is_inv_cov_set_ = True
+        log.spdlog_debug("{}: {}", fname, errends)
+        return
     for i in range(self.ndata_):
         self.inv_cov_masked_[i, i] *= self.get_mask(i)*self.get_mask(i)
         for j in range(i):
@@ -5972,6 +6208,62 @@ def IP_set_inv_cov(self: "IP", cov_filename: str) -> None:
 
 
 IP.set_inv_cov = IP_set_inv_cov
+
+
+@accel.njit
+def _set_inv_cov_fill_nb(table, ncols, mask, Ndata, cov):
+    """Numba kernel of IP_set_inv_cov's loops over the file's rows (3, 4, or 10 columns), in their order and
+    operations: the entry (j, k), masked by get_mask(j) and get_mask(k) off the diagonal, mirrored to (k, j).
+
+    Parameters: table [nrows][ncols], the file; ncols; mask [ndata] (int); Ndata, like.Ndata, get_mask's bound;
+        cov [ndata][ndata], written.
+    Returns: True, or False before writing anything when an index is out of the range the plain loop accepts (the
+        caller then runs the plain loop, which reports it).
+    """
+    n = cov.shape[0]
+    for i in range(table.shape[0]):
+        j = int(table[i, 0])
+        k = int(table[i, 1])
+        if j < 0 or k < 0 or j >= n or k >= n or j > Ndata or k > Ndata:
+            return False
+    for i in range(table.shape[0]):
+        j = int(table[i, 0])
+        k = int(table[i, 1])
+        if ncols == 3:
+            cov[j, k] = table[i, 2]
+        elif ncols == 4:
+            cov[j, k] = table[i, 2] + table[i, 3]
+        else:
+            cov[j, k] = table[i, 8] + table[i, 9]
+        if j != k:
+            cov[j, k] *= mask[j]
+            cov[j, k] *= mask[k]
+            cov[k, j] = cov[j, k]
+    return True
+
+
+@accel.njit
+def _set_inv_cov_masks_nb(ndata, mask, index_sqzd, cov, inv_cov, cov_sqzd, inv_cov_sqzd):
+    """Numba kernel of IP_set_inv_cov's last two loops: the mask applied again to the inverse (mirrored), then the
+    squeezed copies of the covariance and the inverse, in the plain loops' order and operations.
+
+    Parameters: ndata; mask [ndata] (int); index_sqzd [ndata] (int); cov, inv_cov [ndata][ndata] (inv_cov
+        written); cov_sqzd, inv_cov_sqzd [ndata_sqzd][ndata_sqzd], written.
+    Returns: True, or False when a kept entry has a negative squeezed index (the plain loop's fatal error).
+    """
+    for i in range(ndata):
+        inv_cov[i, i] *= mask[i]*mask[i]
+        for j in range(i):
+            inv_cov[i, j] *= mask[i]*mask[j]
+            inv_cov[j, i] = inv_cov[i, j]
+    for i in range(ndata):
+        for j in range(ndata):
+            if mask[i] > 0.99 and mask[j] > 0.99:
+                if index_sqzd[i] < 0 or index_sqzd[j] < 0:
+                    return False
+                cov_sqzd[index_sqzd[i], index_sqzd[j]] = cov[i, j]
+                inv_cov_sqzd[index_sqzd[i], index_sqzd[j]] = inv_cov[i, j]
+    return True
 
 
 # ---------------------------------------------------------------------------

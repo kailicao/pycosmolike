@@ -38,6 +38,8 @@ from collections.abc import Callable
 import numpy as np
 import scipy.special
 
+from pycosmolike.legacy import accel
+
 
 GSL_SUCCESS = 0
 GSL_FAILURE = -1
@@ -1041,6 +1043,9 @@ def gsl_sf_legendre_Pl_deriv_array(lmax: int, x: float, result_array: np.ndarray
     if lmax < 0 or x < -1.0 or x > 1.0:
         gsl_error("domain error", "specfunc/legendre_poly.c", 0, GSL_EDOM)
         return GSL_EDOM
+    if accel.USE_NUMBA:  # the Numba kernel of the recurrence below (accel.py)
+        _legendre_Pl_deriv_array_nb(lmax, float(x), result_array, result_deriv_array)
+        return GSL_SUCCESS
     vals = [0.0] * (lmax + 1)
     ders = [0.0] * (lmax + 1)
     vals[0] = 1.0
@@ -1058,3 +1063,25 @@ def gsl_sf_legendre_Pl_deriv_array(lmax: int, x: float, result_array: np.ndarray
     result_array[:lmax+1] = vals
     result_deriv_array[:lmax+1] = ders
     return GSL_SUCCESS
+
+
+@accel.njit
+def _legendre_Pl_deriv_array_nb(lmax, x, result_array, result_deriv_array):
+    """Numba kernel of gsl_sf_legendre_Pl_deriv_array's recurrences, in their operations and order.
+
+    Parameters: lmax >= 0; x in [-1, 1]; result_array, result_deriv_array [>= lmax+1], written at 0..lmax.
+    Returns: nothing.
+    """
+    result_array[0] = 1.0
+    result_deriv_array[0] = 0.0
+    if lmax >= 1:
+        result_array[1] = x
+        result_deriv_array[1] = 1.0
+        p_prev = 1.0
+        p = x
+        dp = 1.0
+        for ell in range(1, lmax):
+            dp = x * dp + (ell + 1) * p
+            p_prev, p = p, ((2 * ell + 1) * x * p - ell * p_prev) / (ell + 1)
+            result_array[ell+1] = p
+            result_deriv_array[ell+1] = dp

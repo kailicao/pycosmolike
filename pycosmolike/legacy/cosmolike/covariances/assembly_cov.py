@@ -13,7 +13,7 @@ import math
 
 import numpy as np
 
-from pycosmolike.legacy import log, simde
+from pycosmolike.legacy import accel, log, simde
 from pycosmolike.legacy.cosmolike import basics
 from pycosmolike.legacy.cosmolike.covariances import gaussian_cov
 
@@ -134,6 +134,24 @@ def gaussian_matrix_cov(nell: int, nfield: int, nobs: int, nbin: int, rows: np.n
     # K_left*G of one block; block holds the projected nbin-by-nbin result.
     # OpenMP: parallel if(nobs > 1) (C line 110); the scratch below is each worker's private copy.
     # The worker's scratch (C lines 112-115).
+    if accel.USE_NUMBA and _gaussian_matrix_cov_checks(nobs, nbin, rows, noise, ell_min, area_sr, pair_area,
+                                                      realspace):
+        # One parallel Numba kernel over the tasks (accel.py), the checks of gaussian_wick_cov and
+        # gaussian_noise_pair_cov made once above (a failing case is left to the plain loop below).
+        nkernel = (4 if realspace else 1)*nbin
+        out = np.empty((nobs*nbin, nobs*nbin))
+        has_b = b_spectra is not None
+        _gaussian_matrix_cov_nb(tasks, np.asarray(rows[:3*nobs], dtype=np.int64),
+                                accel.rows_2d(spectra, nfield*nfield, nell),
+                                accel.rows_2d(b_spectra, nfield*nfield, nell) if has_b else np.zeros((1, 1)), has_b,
+                                np.asarray(noise[:nfield], dtype=np.float64), accel.rows_2d(kernels, nkernel, nell),
+                                ell_min, nell, nbin, nfield, area_sr/(4.0*math.pi),
+                                np.asarray(pair_area[:nbin], dtype=np.float64) if realspace else np.zeros(1),
+                                realspace, accel.threads(), out)
+        for row in range(nobs*nbin):
+            output[row][:nobs*nbin] = out[row]
+        return
+
     harmonics = basics.malloc2d(2, nell)  # E and B Wick power
     harmonic = harmonics[0]  # combined angular covariance
     weighted = basics.malloc2d(nbin, nell)  # left times power
@@ -323,6 +341,154 @@ def gaussian_matrix_cov(nell: int, nfield: int, nobs: int, nbin: int, rows: np.n
 # signed. Inputs are read-only and output is fully overwritten, with the
 # row shapes and physical units in assembly_cov.h.
 # ---------------------------------------------------------------------------
+@accel.njit_parallel
+def _connected_matrix_cov_nb(tasks, counts, groups, windows, projected, measure, nobs, nbin, largest, nchunk,
+                             output):
+    """Parallel Numba kernel of connected_matrix_cov's loop over the tasks (probe pair and bin pair), with
+    gaussian_project_cov's kernel inside, in the plain loop's operations: the tasks are split into nchunk
+    contiguous chunks spread over the threads (accel.threads), each chunk with its own work arrays; each task is
+    computed serially and writes only its own entries (and their mirrors), so the matrix is the serial loop's on any
+    number of threads.
+
+    Parameters: tasks int [4*ntask], (left probe, right probe, left bin, right bin); counts int [4]; groups int
+        [4*nobs]; windows [4*nobs][nnode], the pair windows by group slot; projected [(4*nbin)^2][nnode]; measure
+        [nnode]; nobs, nbin; largest, the largest count; nchunk; output [nobs*nbin][nobs*nbin], written in full.
+    Returns: nothing.
+    """
+    ntask = tasks.shape[0]//4
+    nnode = measure.shape[0]
+    for chunk in accel.prange(nchunk):
+        weight = np.empty(nnode)
+        block = np.empty((largest, largest))
+        weighted = np.empty((gaussian_cov._PROJECT_CHUNK, largest))
+        right_t = np.empty((gaussian_cov._PROJECT_CHUNK, (largest + 3)//4*4))
+        totals = np.empty((largest, (largest + 3)//4*4))
+        for task in range(chunk*ntask//nchunk, (chunk+1)*ntask//nchunk):
+            left = tasks[4*task]
+            right = tasks[4*task+1]
+            first = tasks[4*task+2]
+            second = tasks[4*task+3]
+            i = left*nbin+first
+            j = right*nbin+second
+            matter = projected[i*(4*nbin)+j]
+            for node in range(nnode):
+                weight[node] = measure[node]*matter[node]
+            nleft = counts[left]
+            nright = counts[right]
+            gaussian_cov._gaussian_project_cov_work_nb(windows[left*nobs:left*nobs+nleft],
+                                                       windows[right*nobs:right*nobs+nright], weight, nnode,
+                                                       weighted, right_t, totals, block)
+            diagonal = (left == right
+                        and first == second)
+            for a in range(nleft):
+                start = a if diagonal else 0
+                for b in range(start, nright):
+                    row = groups[left*nobs+a]*nbin+first
+                    col = groups[right*nobs+b]*nbin+second
+                    output[row, col] = block[a, b]
+                    output[col, row] = block[a, b]
+
+
+def _gaussian_matrix_cov_checks(nobs: int, nbin: int, rows: np.ndarray, noise: np.ndarray, ell_min: int,
+                                area_sr: float, pair_area: np.ndarray | None, realspace: int) -> bool:
+    """Not in the C: whether every call of gaussian_wick_cov and gaussian_noise_pair_cov in gaussian_matrix_cov's
+    loop passes its checks, so that the kernel, which makes none, may run (otherwise the plain loop reports the
+    error as the C does)."""
+    fsky = area_sr/(4.0*math.pi)
+    if (ell_min < 0
+            or not math.isfinite(fsky)
+            or fsky <= 0.0
+            or fsky > 1.0):
+        return False
+    if not realspace:
+        return True
+    for observable in range(nobs):
+        probe = int(rows[3*observable])
+        if (probe < gaussian_cov.XI_PLUS_COV
+                or probe > gaussian_cov.W_THETA_COV):
+            return False
+        for field in (int(rows[3*observable+1]), int(rows[3*observable+2])):
+            if (field < 0
+                    or not math.isfinite(noise[field])
+                    or noise[field] < 0.0):
+                return False
+    for bin in range(nbin):
+        if (not math.isfinite(pair_area[bin])
+                or pair_area[bin] <= 0.0):
+            return False
+    return True
+
+
+@accel.njit_parallel
+def _gaussian_matrix_cov_nb(tasks, rows, spectra, b_spectra, has_b, noise, kernels, ell_min, nell, nbin, nfield,
+                            fsky, pair_area, realspace, nchunk, output):
+    """Parallel Numba kernel of gaussian_matrix_cov's loop over the tasks (observable pairs r <= s), with
+    gaussian_wick_cov's, gaussian_project_cov's, and gaussian_noise_pair_cov's kernels inside, in the plain loop's
+    operations: the tasks are split into nchunk contiguous chunks spread over the threads (accel.threads), each
+    chunk with its own work arrays; each task is computed serially and writes only its own block (and its mirror),
+    so the matrix is the serial loop's on any number of threads.
+
+    Parameters: tasks int [2*ntask]; rows int [nobs*3]; spectra, b_spectra [nfield*nfield][nell] (b_spectra unused
+        unless has_b); noise [nfield]; kernels [(4 or 1)*nbin][nell]; ell_min, nell, nbin, nfield; fsky =
+        area_sr/(4 pi); pair_area [nbin] (unused in Fourier space); realspace; nchunk; output
+        [nobs*nbin][nobs*nbin], written in full.
+    Returns: nothing.
+    """
+    ntask = tasks.shape[0]//2
+    for chunk in accel.prange(nchunk):
+        harmonics = np.empty((2, nell))
+        block = np.empty((nbin, nbin))
+        weighted = np.empty((gaussian_cov._PROJECT_CHUNK, nbin))
+        right_t = np.empty((gaussian_cov._PROJECT_CHUNK, (nbin + 3)//4*4))
+        totals = np.empty((nbin, (nbin + 3)//4*4))
+        for index in range(chunk*ntask//nchunk, (chunk+1)*ntask//nchunk):
+            first = tasks[2*index]
+            second = tasks[2*index+1]
+            a = rows[3*first+1]
+            b = rows[3*first+2]
+            c = rows[3*second+1]
+            d = rows[3*second+2]
+            left_probe = rows[3*first] if realspace else 0
+            right_probe = rows[3*second] if realspace else 0
+            noise_ac = noise[a] if a == c else 0.0
+            noise_bd = noise[b] if b == d else 0.0
+            noise_ad = noise[a] if a == d else 0.0
+            noise_bc = noise[b] if b == c else 0.0
+            pure_noise = 0.0
+            if not realspace:  # include_noise_noise
+                pure_noise = noise_ac*noise_bd + noise_ad*noise_bc
+            harmonic = harmonics[0]
+            gaussian_cov._gaussian_wick_cov_nb(ell_min, nell, fsky, spectra[a*nfield+c], spectra[b*nfield+d],
+                                               spectra[a*nfield+d], spectra[b*nfield+c], noise_ac, noise_bd,
+                                               noise_ad, noise_bc, pure_noise, harmonic)
+            if (realspace
+                    and has_b
+                    and left_probe <= gaussian_cov._XI_MINUS
+                    and right_probe <= gaussian_cov._XI_MINUS):
+                harmonic_b = harmonics[1]
+                gaussian_cov._gaussian_wick_cov_nb(ell_min, nell, fsky, b_spectra[a*nfield+c],
+                                                   b_spectra[b*nfield+d], b_spectra[a*nfield+d],
+                                                   b_spectra[b*nfield+c], noise_ac, noise_bd, noise_ad, noise_bc,
+                                                   0.0, harmonic_b)
+                sign = 1.0 if left_probe == right_probe else -1.0
+                for ell in range(nell):
+                    harmonic[ell] = harmonic[ell] + sign*harmonic_b[ell]
+            gaussian_cov._gaussian_project_cov_work_nb(kernels[left_probe*nbin:left_probe*nbin+nbin],
+                                                       kernels[right_probe*nbin:right_probe*nbin+nbin], harmonic,
+                                                       nell, weighted, right_t, totals, block)
+            if realspace:
+                for bin in range(nbin):
+                    block[bin, bin] += gaussian_cov._gaussian_noise_pair_cov_nb(left_probe, right_probe, a, b, c, d,
+                                                                                noise[a], noise[b], pair_area[bin])
+            for left in range(nbin):
+                start = left if first == second else 0
+                for right in range(start, nbin):
+                    i = first*nbin+left
+                    j = second*nbin+right
+                    output[i, j] = block[left, right]
+                    output[j, i] = block[left, right]
+
+
 def connected_matrix_cov(nobs: int, nbin: int, nnode: int, probes: np.ndarray, pair_window: np.ndarray,
                          projected: np.ndarray, measure: np.ndarray, output: np.ndarray) -> None:
     """The connected (trispectrum) covariance matrix: for each pair of probes and angular bins, measure*T at the
@@ -413,6 +579,19 @@ def connected_matrix_cov(nobs: int, nbin: int, nnode: int, probes: np.ndarray, p
     # among workers.
     # OpenMP: parallel if(ntask > 1) (C line 371); the scratch below is each worker's private copy.
     # The worker's scratch (C lines 373-375).
+    if accel.USE_NUMBA:  # one parallel Numba kernel over the tasks below (accel.py)
+        window_rows = np.zeros((4*nobs, nnode))
+        for slot in range(4*nobs):
+            if windows[slot] is not None:
+                window_rows[slot] = windows[slot][:nnode]
+        out = np.empty((nobs*nbin, nobs*nbin))
+        _connected_matrix_cov_nb(tasks[:4*ntask], counts, groups, window_rows,
+                                 accel.rows_2d(projected, 16*nbin*nbin, nnode), np.asarray(measure[:nnode]), nobs,
+                                 nbin, largest, accel.threads(), out)
+        for row in range(nobs*nbin):
+            output[row][:nobs*nbin] = out[row]
+        return
+
     weight = np.empty(nnode)  # measure*T
     weighted = basics.malloc2d(largest, nnode)  # weighted W
     block = basics.malloc2d(largest, largest)  # catalog block

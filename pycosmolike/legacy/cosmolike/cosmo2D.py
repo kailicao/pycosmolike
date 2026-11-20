@@ -12,7 +12,7 @@ through `log.py`, by the C names.
 import math
 import numpy as np
 from pycosmolike import settings
-from pycosmolike.legacy import fftw, gsl, log, omp, simde
+from pycosmolike.legacy import accel, fftw, gsl, log, omp, simde
 from pycosmolike.legacy.cosmolike import (
     basics,
     bias,
@@ -392,6 +392,10 @@ def limber_fill_interp(ntab: int, tab: np.ndarray, out: np.ndarray, lmin: int, l
     (= 1/lim[2]); n: number of grid points in the interpolation table (= nell).
     Returns nothing; the interpolated values are written into out[q][lmin..lmax-1] for every table q.
     """
+    if accel.USE_NUMBA:  # the Numba kernel of the two loops below (accel.py)
+        _limber_fill_interp_nb(ntab, tab[0], tab[ntab - 1], out[0], out[ntab - 1], lmin, lmax, ln_ell, a, inv_dx, n)
+        return
+
     # Vector constants: one copy of each scalar, broadcast to all 4 lanes
     # of a 256-bit register (a v4d holds 4 doubles side by side)
     # (C lines 339-350)
@@ -463,6 +467,93 @@ def limber_fill_interp(ntab: int, tab: np.ndarray, out: np.ndarray, lmin: int, l
         t = r - ic
         for q in range(ntab):
             out[q][l] = tab[q][ic] + t * (tab[q][ic + 1] - tab[q][ic])
+        l += 1
+
+
+@accel.njit
+def _limber_fill_interp_rows_nb(nrow, tab, out, lmin, lmax, ln_ell, a, inv_dx, n):
+    """Numba kernel of limber_fill_interp for nrow tables on one grid (the fills of every pair of a probe): the cell
+    and fraction of each multipole computed once, as _limber_fill_interp_nb computes them (its vector loop's lane
+    operations for the multipoles it takes four at a time, its scalar tail's for the rest), then every row read with
+    them, in its operations; each output value is the one a call of limber_fill_interp on that row gives.
+
+    Parameters: nrow; tab [nrow][n], out [nrow][>=lmax] (written at lmin..lmax-1); lmin, lmax, ln_ell, a, inv_dx, n: as
+        limber_fill_interp's.
+    Returns: nothing.
+    """
+    m = lmax - lmin
+    if m <= 0:
+        return
+    cell = np.empty(m, dtype=np.int64)
+    frac = np.empty(m)
+    vmax_idx = float(n - 2)
+    l = lmin
+    while l <= lmax - 4:  # the vector loop's lanes
+        for j in range(4):
+            vr = (ln_ell[l + j] - a) * inv_dx
+            vi = math.floor(vr)
+            mx = vi if vi > 0.0 else 0.0
+            vicdb = mx if mx < vmax_idx else vmax_idx
+            frac[l + j - lmin] = vr - vicdb
+            cell[l + j - lmin] = int(vicdb)
+        l += 4
+    nvec = l - lmin
+    while l < lmax:  # the scalar tail
+        r = (ln_ell[l] - a) * inv_dx
+        i = int(math.floor(r))
+        ic = 0 if i < 0 else (n - 2 if i >= n - 1 else i)
+        frac[l - lmin] = r - ic
+        cell[l - lmin] = ic
+        l += 1
+    for q in range(nrow):
+        for u in range(nvec):
+            ic = cell[u]
+            v0 = tab[q, ic]
+            v1 = tab[q, ic + 1]
+            out[q, lmin + u] = accel.fma(frac[u], v1 - v0, v0)
+        for u in range(nvec, m):
+            ic = cell[u]
+            t = frac[u]
+            out[q, lmin + u] = tab[q, ic] + t * (tab[q, ic + 1] - tab[q, ic])
+
+
+@accel.njit
+def _limber_fill_interp_nb(ntab, tab0, tab1, out0, out1, lmin, lmax, ln_ell, a, inv_dx, n):
+    """Numba kernel of limber_fill_interp's two loops, in their operations and order: the vector loop lane by lane,
+    as simde.py's intrinsics compute it (the max and min of the instructions, truncation to int32, one rounding in
+    the fused multiply-add), then the scalar tail.
+
+    Parameters: ntab (1 or 2); tab0, tab1: the tables [n] (tab1 read only when ntab is 2); out0, out1: the outputs,
+        written at lmin..lmax-1; lmin, lmax, ln_ell, a, inv_dx, n: as limber_fill_interp's.
+    Returns: nothing.
+    """
+    vmax_idx = float(n - 2)
+    l = lmin
+    while l <= lmax - 4:
+        for j in range(4):
+            vr = (ln_ell[l + j] - a) * inv_dx
+            vi = math.floor(vr)
+            m = vi if vi > 0.0 else 0.0  # simde_mm256_max_pd(vi, 0)
+            vicdb = m if m < vmax_idx else vmax_idx  # simde_mm256_min_pd(., n - 2)
+            vt = vr - vicdb
+            vic = int(vicdb)  # simde_mm256_cvttpd_epi32: whole numbers in [0, n - 2]
+            v0 = tab0[vic]
+            v1 = tab0[vic + 1]
+            out0[l + j] = accel.fma(vt, v1 - v0, v0)
+            if ntab == 2:
+                v0 = tab1[vic]
+                v1 = tab1[vic + 1]
+                out1[l + j] = accel.fma(vt, v1 - v0, v0)
+        l += 4
+
+    while l < lmax:
+        r = (ln_ell[l] - a) * inv_dx
+        i = int(math.floor(r))
+        ic = 0 if i < 0 else (n - 2 if i >= n - 1 else i)
+        t = r - ic
+        out0[l] = tab0[ic] + t * (tab0[ic + 1] - tab0[ic])
+        if ntab == 2:
+            out1[l] = tab1[ic] + t * (tab1[ic + 1] - tab1[ic])
         l += 1
 
 
@@ -560,6 +651,11 @@ def legendre_sums(NSIZE: int, ntheta: int, lmin: int, lmax: int, Pl: np.ndarray,
     sums; lmax: one past the last multipole of the sums; Pl: [ntheta][lmax] bin-averaged Legendre kernel; Cl:
     [NSIZE][lmax] C_l at every integer l; w_vec: output [NSIZE*ntheta], indexed nz*ntheta + i (written in place).
     """
+    if accel.USE_NUMBA:  # the Numba kernel of the loops below (accel.py)
+        _legendre_sums_nb(NSIZE, ntheta, lmin, lmax, accel.rows_2d(Pl, ntheta, lmax), accel.rows_2d(Cl, NSIZE, lmax),
+                          w_vec)
+        return
+
     # nz and i are the first spectrum and the first theta bin of the group,
     # which covers spectra nz .. nz+3 and theta bins i .. i+3
     # OpenMP: parallel for collapse(2) over (nz, i), schedule(static) (C line 568)
@@ -631,6 +727,41 @@ def legendre_sums(NSIZE: int, ntheta: int, lmin: int, lmax: int, Pl: np.ndarray,
                         w_vec[(nz + a)*ntheta + (i + b)] = sum_[a][b]
 
 
+# Not in the C: the block of multipoles the Legendre kernels below sum in one pass (2,048 l: the block's kernel rows,
+# transposed, stay in the processor's cache).
+LEGENDRE_LBLOCK = 2048
+
+
+@accel.njit
+def _legendre_sums_nb(NSIZE, ntheta, lmin, lmax, Pl, Cl, w_vec):
+    """Numba kernel of legendre_sums: every sum w[nz][i] = sum over l of Pl[i][l] Cl[nz][l], each in increasing l, as
+    the plain loop adds it (its groups of four by four only share the reads). The multipoles are taken in blocks of
+    LEGENDRE_LBLOCK, the block's kernel transposed to [l][i], so that the sums of all theta bins of one spectrum
+    advance together in a contiguous innermost loop (vector instructions), each still adding its own products in
+    the same order.
+    Parameters: NSIZE, ntheta, lmin, lmax: as legendre_sums'; Pl [ntheta][>=lmax]; Cl [NSIZE][>=lmax]; w_vec
+        [NSIZE*ntheta], written.
+    Returns: nothing.
+    """
+    acc = np.zeros((NSIZE, ntheta))
+    pt = np.empty((LEGENDRE_LBLOCK, ntheta))
+    for l0 in range(lmin, lmax, LEGENDRE_LBLOCK):
+        l1 = min(l0 + LEGENDRE_LBLOCK, lmax)
+        for i in range(ntheta):
+            for l in range(l0, l1):
+                pt[l-l0, i] = Pl[i, l]
+        for nz in range(NSIZE):
+            a = acc[nz]
+            for l in range(l0, l1):
+                c = Cl[nz, l]
+                p = pt[l-l0]
+                for i in range(ntheta):
+                    a[i] += p[i] * c
+    for nz in range(NSIZE):
+        for i in range(ntheta):
+            w_vec[nz*ntheta + i] = acc[nz, i]
+
+
 # ---------------------------------------------------------------------------
 # Legendre sums of xi_pm_tomo, for every shear pair nz and theta bin i:
 #
@@ -665,6 +796,12 @@ def legendre_sums_xipm(NSIZE: int, ntheta: int, lmin: int, lmax: int, Glp: np.nd
     [NSIZE][lmax] B-mode C_l at every integer l; xip, xim: outputs [NSIZE*ntheta], indexed nz*ntheta + i (written in
     place).
     """
+    if accel.USE_NUMBA:  # the Numba kernel of the loops below (accel.py)
+        _legendre_sums_xipm_nb(NSIZE, ntheta, lmin, lmax, accel.rows_2d(Glp, ntheta, lmax),
+                               accel.rows_2d(Glm, ntheta, lmax), accel.rows_2d(Cl_EE, NSIZE, lmax),
+                               accel.rows_2d(Cl_BB, NSIZE, lmax), xip, xim)
+        return
+
     # nz and i are the first pair and the first theta bin of the group,
     # which covers pairs nz, nz+1 and theta bins i .. i+3
     # OpenMP: parallel for collapse(2) over (nz, i), schedule(static) (C line 688)
@@ -740,6 +877,46 @@ def legendre_sums_xipm(NSIZE: int, ntheta: int, lmin: int, lmax: int, Glp: np.nd
                     if nz + a < NSIZE and i + b < ntheta:
                         xip[(nz + a)*ntheta + (i + b)] = sp[a][b]
                         xim[(nz + a)*ntheta + (i + b)] = sm[a][b]
+
+
+@accel.njit
+def _legendre_sums_xipm_nb(NSIZE, ntheta, lmin, lmax, Glp, Glm, Cl_EE, Cl_BB, xip, xim):
+    """Numba kernel of legendre_sums_xipm: EE + BB and EE - BB formed per l as the plain loop forms them, and every
+    sum over l in increasing l, as the plain loop adds it (its groups of two pairs by four theta bins only share the
+    reads). The multipoles are taken in blocks of LEGENDRE_LBLOCK with the kernels transposed, as in
+    _legendre_sums_nb, so that the sums of all theta bins of one pair advance together in contiguous innermost loops.
+    Parameters: NSIZE, ntheta, lmin, lmax: as legendre_sums_xipm's; Glp, Glm [ntheta][>=lmax]; Cl_EE, Cl_BB
+        [NSIZE][>=lmax]; xip, xim [NSIZE*ntheta], written.
+    Returns: nothing.
+    """
+    accp = np.zeros((NSIZE, ntheta))
+    accm = np.zeros((NSIZE, ntheta))
+    gp = np.empty((LEGENDRE_LBLOCK, ntheta))
+    gm = np.empty((LEGENDRE_LBLOCK, ntheta))
+    for l0 in range(lmin, lmax, LEGENDRE_LBLOCK):
+        l1 = min(l0 + LEGENDRE_LBLOCK, lmax)
+        for i in range(ntheta):
+            for l in range(l0, l1):
+                gp[l-l0, i] = Glp[i, l]
+                gm[l-l0, i] = Glm[i, l]
+        for nz in range(NSIZE):
+            ap = accp[nz]
+            am = accm[nz]
+            for l in range(l0, l1):
+                ee = Cl_EE[nz, l]
+                bb = Cl_BB[nz, l]
+                sum_eb = ee + bb
+                dif_eb = ee - bb
+                g1 = gp[l-l0]
+                g2 = gm[l-l0]
+                for i in range(ntheta):
+                    ap[i] += g1[i] * sum_eb
+                for i in range(ntheta):
+                    am[i] += g2[i] * dif_eb
+    for nz in range(NSIZE):
+        for i in range(ntheta):
+            xip[nz*ntheta + i] = accp[nz, i]
+            xim[nz*ntheta + i] = accm[nz, i]
 
 
 # ---------------------------------------------------------------------------
@@ -867,13 +1044,16 @@ def xi_pm_tomo(pm: int, nt: int, ni: int, nj: int, limber: int) -> float:
             xmax[i] = r.xmax
 
         # OpenMP: parallel for collapse(2) over (i, l), schedule(static) (C line 892)
-        for i in range(structs.Ntable.Ntheta):
-            for l in range(structs.Ntable.LMAX + 1):
-                r = basics.set_bin_average(i, l)
-                Pmin[i][l] = r.Pmin
-                Pmax[i][l] = r.Pmax
-                dPmin[i][l] = r.dPmin
-                dPmax[i][l] = r.dPmax
+        if accel.USE_NUMBA:  # the same values, copied from set_bin_average's table (built by the calls above)
+            basics._set_bin_average_rows(structs.Ntable.Ntheta, structs.Ntable.LMAX, Pmin, Pmax, dPmin, dPmax)
+        else:
+            for i in range(structs.Ntable.Ntheta):
+                for l in range(structs.Ntable.LMAX + 1):
+                    r = basics.set_bin_average(i, l)
+                    Pmin[i][l] = r.Pmin
+                    Pmax[i][l] = r.Pmax
+                    dPmin[i][l] = r.dPmin
+                    dPmax[i][l] = r.dPmax
 
         # The kernels below lmin are zero (C lines 903-909).
         lmin = 1
@@ -976,27 +1156,31 @@ def xi_pm_tomo(pm: int, nt: int, ni: int, nj: int, limber: int) -> float:
         # The kernels (C lines 1002-1025).
         # Question (see the page, question 1): with the spin factor of C_l^EE, the code applies both factors.
         # OpenMP: parallel for collapse(2) over (i, l), schedule(static) (C line 1002)
-        for i in range(structs.Ntable.Ntheta):
-            for l in range(lmin, structs.Ntable.LMAX):
-                Glpm[0][i][l] = (2.*l+1)/(2.*math.pi*l*l*(l+1)*(l+1))*(
-                    -l*(l-1.)/2*(l+2./(2*l+1)) * (Pmin[i][l-1]-Pmax[i][l-1])
-                    - l*(l-1.)*(2.-l)/2 * (xmin[i]*Pmin[i][l]-xmax[i]*Pmax[i][l])
-                    + l*(l-1.)/(2.*l+1) * (Pmin[i][l+1]-Pmax[i][l+1])
-                    + (4-l)*(dPmin[i][l]-dPmax[i][l])
-                    + (l+2)*(xmin[i]*dPmin[i][l-1] - xmax[i]*dPmax[i][l-1] - Pmin[i][l-1] + Pmax[i][l-1])
-                    + 2*(l-1)*(xmin[i]*dPmin[i][l] - xmax[i]*dPmax[i][l] - Pmin[i][l] + Pmax[i][l])
-                    - 2*(l+2)*(dPmin[i][l-1]-dPmax[i][l-1])
-                )/(xmin[i]-xmax[i])
+        if accel.USE_NUMBA:  # the Numba kernel of the loop below (accel.py)
+            _xi_pm_tomo_kernels_nb(structs.Ntable.Ntheta, lmin, structs.Ntable.LMAX, xmin, xmax, Pmin, Pmax, dPmin,
+                                   dPmax, Glpm[0], Glpm[1])
+        else:
+            for i in range(structs.Ntable.Ntheta):
+                for l in range(lmin, structs.Ntable.LMAX):
+                    Glpm[0][i][l] = (2.*l+1)/(2.*math.pi*l*l*(l+1)*(l+1))*(
+                        -l*(l-1.)/2*(l+2./(2*l+1)) * (Pmin[i][l-1]-Pmax[i][l-1])
+                        - l*(l-1.)*(2.-l)/2 * (xmin[i]*Pmin[i][l]-xmax[i]*Pmax[i][l])
+                        + l*(l-1.)/(2.*l+1) * (Pmin[i][l+1]-Pmax[i][l+1])
+                        + (4-l)*(dPmin[i][l]-dPmax[i][l])
+                        + (l+2)*(xmin[i]*dPmin[i][l-1] - xmax[i]*dPmax[i][l-1] - Pmin[i][l-1] + Pmax[i][l-1])
+                        + 2*(l-1)*(xmin[i]*dPmin[i][l] - xmax[i]*dPmax[i][l] - Pmin[i][l] + Pmax[i][l])
+                        - 2*(l+2)*(dPmin[i][l-1]-dPmax[i][l-1])
+                    )/(xmin[i]-xmax[i])
 
-                Glpm[1][i][l] = (2.*l+1)/(2.*math.pi*l*l*(l+1)*(l+1))*(
-                    -l*(l-1.)/2*(l+2./(2*l+1)) * (Pmin[i][l-1]-Pmax[i][l-1])
-                    - l*(l-1.)*(2.-l)/2 * (xmin[i]*Pmin[i][l]-xmax[i]*Pmax[i][l])
-                    + l*(l-1.)/(2.*l+1) * (Pmin[i][l+1]-Pmax[i][l+1])
-                    + (4-l)*(dPmin[i][l]-dPmax[i][l])
-                    + (l+2)*(xmin[i]*dPmin[i][l-1] - xmax[i]*dPmax[i][l-1] - Pmin[i][l-1] + Pmax[i][l-1])
-                    - 2*(l-1)*(xmin[i]*dPmin[i][l] - xmax[i]*dPmax[i][l] - Pmin[i][l] + Pmax[i][l])
-                    + 2*(l+2)*(dPmin[i][l-1]-dPmax[i][l-1])
-                )/(xmin[i]-xmax[i])
+                    Glpm[1][i][l] = (2.*l+1)/(2.*math.pi*l*l*(l+1)*(l+1))*(
+                        -l*(l-1.)/2*(l+2./(2*l+1)) * (Pmin[i][l-1]-Pmax[i][l-1])
+                        - l*(l-1.)*(2.-l)/2 * (xmin[i]*Pmin[i][l]-xmax[i]*Pmax[i][l])
+                        + l*(l-1.)/(2.*l+1) * (Pmin[i][l+1]-Pmax[i][l+1])
+                        + (4-l)*(dPmin[i][l]-dPmax[i][l])
+                        + (l+2)*(xmin[i]*dPmin[i][l-1] - xmax[i]*dPmax[i][l-1] - Pmin[i][l-1] + Pmax[i][l-1])
+                        - 2*(l-1)*(xmin[i]*dPmin[i][l] - xmax[i]*dPmax[i][l] - Pmin[i][l] + Pmax[i][l])
+                        + 2*(l+2)*(dPmin[i][l-1]-dPmax[i][l-1])
+                    )/(xmin[i]-xmax[i])
         # free(P): nothing in Python
         P = None
 
@@ -1031,7 +1215,12 @@ def xi_pm_tomo(pm: int, nt: int, ni: int, nj: int, limber: int) -> float:
         if 1 == limber:
             C_ss_tomo_limber_nointerp_batch(lmin, structs.limits.LMIN_tab, NSIZE, Cl)
             # OpenMP: parallel for over nz, schedule(static) (C line 1055)
-            for nz in range(NSIZE):
+            fill_nb = accel.USE_NUMBA and isinstance(Cl, np.ndarray)  # the Numba kernel of the fills below, every
+            for c in range(2 if fill_nb else 0):                         # pair in one call (accel.py)
+                _limber_fill_interp_rows_nb(NSIZE, accel.rows_2d(ss_.tab[c], NSIZE, ss_.nell), Cl[c],
+                                            structs.limits.LMIN_tab, structs.Ntable.LMAX, lnell, ss_.lim[0],
+                                            1.0/ss_.lim[2], ss_.nell)
+            for nz in range(0 if fill_nb else NSIZE):
                 C_ss_tomo_limber_fill(nz, structs.limits.LMIN_tab, structs.Ntable.LMAX,
                                       lnell, Cl[0][nz], Cl[1][nz])
         else:
@@ -1055,6 +1244,38 @@ def xi_pm_tomo(pm: int, nt: int, ni: int, nj: int, limber: int) -> float:
     if q < 0 or q > NSIZE*structs.Ntable.Ntheta - 1:
         log.log_fatal("internal logic error in selecting bin number"); raise SystemExit(1)
     return xipm[0][q] if (pm > 0) else xipm[1][q]
+
+
+@accel.njit
+def _xi_pm_tomo_kernels_nb(Ntheta, lmin, LMAX, xmin, xmax, Pmin, Pmax, dPmin, dPmax, Glp, Glm):
+    """Numba kernel of xi_pm_tomo's loop over (i, l) that builds the bin-averaged kernels Gl_+ and Gl_-, in the plain
+    loop's expressions (integer factors as Python ints, then made doubles where the plain loop's are).
+
+    Parameters: Ntheta, lmin, LMAX; xmin, xmax [Ntheta]; Pmin, Pmax, dPmin, dPmax [Ntheta][LMAX+1]; Glp, Glm
+        [Ntheta][LMAX], written at l = lmin..LMAX-1.
+    Returns: nothing.
+    """
+    for i in range(Ntheta):
+        for l in range(lmin, LMAX):
+            Glp[i, l] = (2.*l+1)/(2.*math.pi*l*l*(l+1)*(l+1))*(
+                -l*(l-1.)/2*(l+2./(2*l+1)) * (Pmin[i, l-1]-Pmax[i, l-1])
+                - l*(l-1.)*(2.-l)/2 * (xmin[i]*Pmin[i, l]-xmax[i]*Pmax[i, l])
+                + l*(l-1.)/(2.*l+1) * (Pmin[i, l+1]-Pmax[i, l+1])
+                + (4-l)*(dPmin[i, l]-dPmax[i, l])
+                + (l+2)*(xmin[i]*dPmin[i, l-1] - xmax[i]*dPmax[i, l-1] - Pmin[i, l-1] + Pmax[i, l-1])
+                + 2*(l-1)*(xmin[i]*dPmin[i, l] - xmax[i]*dPmax[i, l] - Pmin[i, l] + Pmax[i, l])
+                - 2*(l+2)*(dPmin[i, l-1]-dPmax[i, l-1])
+            )/(xmin[i]-xmax[i])
+
+            Glm[i, l] = (2.*l+1)/(2.*math.pi*l*l*(l+1)*(l+1))*(
+                -l*(l-1.)/2*(l+2./(2*l+1)) * (Pmin[i, l-1]-Pmax[i, l-1])
+                - l*(l-1.)*(2.-l)/2 * (xmin[i]*Pmin[i, l]-xmax[i]*Pmax[i, l])
+                + l*(l-1.)/(2.*l+1) * (Pmin[i, l+1]-Pmax[i, l+1])
+                + (4-l)*(dPmin[i, l]-dPmax[i, l])
+                + (l+2)*(xmin[i]*dPmin[i, l-1] - xmax[i]*dPmax[i, l-1] - Pmin[i, l-1] + Pmax[i, l-1])
+                - 2*(l-1)*(xmin[i]*dPmin[i, l] - xmax[i]*dPmax[i, l] - Pmin[i, l] + Pmax[i, l])
+                + 2*(l+2)*(dPmin[i, l-1]-dPmax[i, l-1])
+            )/(xmin[i]-xmax[i])
 
 
 # ---------------------------------------------------------------------------
@@ -1168,11 +1389,14 @@ def w_gammat_tomo(nt: int, ni: int, nj: int, limber: int) -> float:
             xmax[i] = r.xmax
 
         # OpenMP: parallel for collapse(2) over (i, l), schedule(static) (C line 1197)
-        for i in range(structs.Ntable.Ntheta):
-            for l in range(structs.Ntable.LMAX + 1):
-                r = basics.set_bin_average(i, l)
-                Pmin[i][l] = r.Pmin
-                Pmax[i][l] = r.Pmax
+        if accel.USE_NUMBA:  # the same values, copied from set_bin_average's table (built by the calls above)
+            basics._set_bin_average_rows(structs.Ntable.Ntheta, structs.Ntable.LMAX, Pmin, Pmax, None, None)
+        else:
+            for i in range(structs.Ntable.Ntheta):
+                for l in range(structs.Ntable.LMAX + 1):
+                    r = basics.set_bin_average(i, l)
+                    Pmin[i][l] = r.Pmin
+                    Pmax[i][l] = r.Pmax
         for i in range(structs.Ntable.Ntheta):
             for l in range(lmin):
                 Pl[i][l] = 0.0
@@ -1234,12 +1458,15 @@ def w_gammat_tomo(nt: int, ni: int, nj: int, limber: int) -> float:
         # The kernel (C lines 1265-1273).
         # Question (see the page, question 1): with the spin factor of C_l^gs, the code applies both factors.
         # OpenMP: parallel for collapse(2) over (i, l), schedule(static) (C line 1265)
-        for i in range(structs.Ntable.Ntheta):
-            for l in range(lmin, structs.Ntable.LMAX):
-                Pl[i][l] = ((2.*l+1)/(4.*math.pi*l*(l+1)*(xmin[i]-xmax[i]))
-                            * ((l+2./(2*l+1.))*(Pmin[i][l-1]-Pmax[i][l-1])
-                               + (2-l)*(xmin[i]*Pmin[i][l]-xmax[i]*Pmax[i][l])
-                               - 2./(2*l+1.)*(Pmin[i][l+1]-Pmax[i][l+1])))
+        if accel.USE_NUMBA:  # the Numba kernel of the loop below (accel.py)
+            _w_gammat_tomo_kernel_nb(structs.Ntable.Ntheta, lmin, structs.Ntable.LMAX, xmin, xmax, Pmin, Pmax, Pl)
+        else:
+            for i in range(structs.Ntable.Ntheta):
+                for l in range(lmin, structs.Ntable.LMAX):
+                    Pl[i][l] = ((2.*l+1)/(4.*math.pi*l*(l+1)*(xmin[i]-xmax[i]))
+                                * ((l+2./(2*l+1.))*(Pmin[i][l-1]-Pmax[i][l-1])
+                                   + (2-l)*(xmin[i]*Pmin[i][l]-xmax[i]*Pmax[i][l])
+                                   - 2./(2*l+1.)*(Pmin[i][l+1]-Pmax[i][l+1])))
 
         # free(P): nothing in Python
         P = None
@@ -1277,13 +1504,25 @@ def w_gammat_tomo(nt: int, ni: int, nj: int, limber: int) -> float:
         if 1 == limber:
             C_gs_tomo_limber_nointerp_batch(lmin, structs.limits.LMIN_tab, NSIZE, Cl)
             # OpenMP: parallel for over nz, schedule(static) (C line 1304)
-            for nz in range(NSIZE):
+            fill_nb = accel.USE_NUMBA and isinstance(Cl, np.ndarray)  # the Numba kernel of the fills below, every
+            if fill_nb:                                                  # pair in one call (accel.py)
+                _limber_fill_interp_rows_nb(NSIZE, accel.rows_2d(gs_.tab, NSIZE, gs_.nell),
+                                            Cl, structs.limits.LMIN_tab,
+                                            structs.Ntable.LMAX, lnell, gs_.lim[0], 1.0/gs_.lim[2],
+                                            gs_.nell)
+            for nz in range(0 if fill_nb else NSIZE):
                 C_gs_tomo_limber_fill(nz, structs.limits.LMIN_tab, structs.Ntable.LMAX, lnell, Cl[nz])
         else:
             tolerance = 0.01
             C_gs_tomo(Cl, tolerance)
             # OpenMP: parallel for over nz, schedule(static) (C line 1312)
-            for nz in range(NSIZE):  # LIMBER PART
+            fill_nb = accel.USE_NUMBA and isinstance(Cl, np.ndarray)  # the Numba kernel of the fills below, every
+            if fill_nb:                                                  # pair in one call (accel.py)
+                _limber_fill_interp_rows_nb(NSIZE, accel.rows_2d(gs_.tab, NSIZE, gs_.nell),
+                                            Cl, structs.limits.LMAX_NOLIMBER,
+                                            structs.Ntable.LMAX, lnell, gs_.lim[0], 1.0/gs_.lim[2],
+                                            gs_.nell)
+            for nz in range(0 if fill_nb else NSIZE):  # LIMBER PART
                 C_gs_tomo_limber_fill(nz, structs.limits.LMAX_NOLIMBER, structs.Ntable.LMAX, lnell, Cl[nz])
         legendre_sums(NSIZE, structs.Ntable.Ntheta, lmin, structs.Ntable.LMAX, Pl, Cl, w_vec)
         cache[0] = structs.cosmology.random
@@ -1316,6 +1555,23 @@ def w_gammat_tomo(nt: int, ni: int, nj: int, limber: int) -> float:
         return w_vec[q]
     else:
         return 0.0
+
+
+@accel.njit
+def _w_gammat_tomo_kernel_nb(Ntheta, lmin, LMAX, xmin, xmax, Pmin, Pmax, Pl):
+    """Numba kernel of w_gammat_tomo's loop over (i, l) that builds the bin-averaged kernel of gamma_t, in the plain
+    loop's expression.
+
+    Parameters: Ntheta, lmin, LMAX; xmin, xmax [Ntheta]; Pmin, Pmax [Ntheta][LMAX+1]; Pl [Ntheta][LMAX], written at
+        l = lmin..LMAX-1.
+    Returns: nothing.
+    """
+    for i in range(Ntheta):
+        for l in range(lmin, LMAX):
+            Pl[i, l] = ((2.*l+1)/(4.*math.pi*l*(l+1)*(xmin[i]-xmax[i]))
+                        * ((l+2./(2*l+1.))*(Pmin[i, l-1]-Pmax[i, l-1])
+                           + (2-l)*(xmin[i]*Pmin[i, l]-xmax[i]*Pmax[i, l])
+                           - 2./(2*l+1.)*(Pmin[i, l+1]-Pmax[i, l+1])))
 
 
 # ---------------------------------------------------------------------------
@@ -1421,11 +1677,14 @@ def w_gg_tomo(nt: int, ni: int, nj: int, limber: int) -> float:
             xmax[i] = r.xmax
 
         # OpenMP: parallel for collapse(2) over (i, l), schedule(static) (C line 1456)
-        for i in range(structs.Ntable.Ntheta):
-            for l in range(structs.Ntable.LMAX + 1):
-                r = basics.set_bin_average(i, l)
-                Pmin[i][l] = r.Pmin
-                Pmax[i][l] = r.Pmax
+        if accel.USE_NUMBA:  # the same values, copied from set_bin_average's table (built by the calls above)
+            basics._set_bin_average_rows(structs.Ntable.Ntheta, structs.Ntable.LMAX, Pmin, Pmax, None, None)
+        else:
+            for i in range(structs.Ntable.Ntheta):
+                for l in range(structs.Ntable.LMAX + 1):
+                    r = basics.set_bin_average(i, l)
+                    Pmin[i][l] = r.Pmin
+                    Pmax[i][l] = r.Pmax
 
         for i in range(structs.Ntable.Ntheta):
             for l in range(lmin):
@@ -1464,11 +1723,14 @@ def w_gg_tomo(nt: int, ni: int, nj: int, limber: int) -> float:
         # -----------------------------------------------------------------------
         # The kernel (C lines 1502-1509).
         # OpenMP: parallel for collapse(2) over (i, l), schedule(static) (C line 1502)
-        for i in range(structs.Ntable.Ntheta):
-            for l in range(lmin, structs.Ntable.LMAX):
-                tmp = (1.0/(xmin[i] - xmax[i]))*(1. / (4.0 * math.pi))
-                Pl[i][l] = tmp*(Pmin[i][l + 1] - Pmax[i][l + 1]
-                                - Pmin[i][l - 1] + Pmax[i][l - 1])
+        if accel.USE_NUMBA:  # the Numba kernel of the loop below (accel.py)
+            _w_gg_tomo_kernel_nb(structs.Ntable.Ntheta, lmin, structs.Ntable.LMAX, xmin, xmax, Pmin, Pmax, Pl)
+        else:
+            for i in range(structs.Ntable.Ntheta):
+                for l in range(lmin, structs.Ntable.LMAX):
+                    tmp = (1.0/(xmin[i] - xmax[i]))*(1. / (4.0 * math.pi))
+                    Pl[i][l] = tmp*(Pmin[i][l + 1] - Pmax[i][l + 1]
+                                    - Pmin[i][l - 1] + Pmax[i][l - 1])
 
         # free(P): nothing in Python
         P = None
@@ -1503,7 +1765,13 @@ def w_gg_tomo(nt: int, ni: int, nj: int, limber: int) -> float:
         if 1 == limber:
             C_gg_tomo_limber_nointerp_batch(lmin, structs.limits.LMIN_tab, NSIZE, Cl)
             # OpenMP: parallel for over nz, schedule(static) (C line 1539)
-            for nz in range(NSIZE):
+            fill_nb = accel.USE_NUMBA and isinstance(Cl, np.ndarray)  # the Numba kernel of the fills below, every
+            if fill_nb:                                                  # pair in one call (accel.py)
+                _limber_fill_interp_rows_nb(NSIZE, accel.rows_2d(gg_.tab, NSIZE, gg_.nell),
+                                            Cl, structs.limits.LMIN_tab,
+                                            structs.Ntable.LMAX, lnell, gg_.lim[0], 1.0/gg_.lim[2],
+                                            gg_.nell)
+            for nz in range(0 if fill_nb else NSIZE):
                 C_gg_tomo_limber_fill(nz, structs.limits.LMIN_tab, structs.Ntable.LMAX, lnell, Cl[nz])
         else:
             # Switch-to-Limber tolerance of the non-Limber gg path. The
@@ -1523,7 +1791,13 @@ def w_gg_tomo(nt: int, ni: int, nj: int, limber: int) -> float:
                 tolerance = 0.01
             C_cl_tomo(Cl, tolerance)
             # OpenMP: parallel for over nz, schedule(static) (C line 1558)
-            for nz in range(NSIZE):  # LIMBER PART
+            fill_nb = accel.USE_NUMBA and isinstance(Cl, np.ndarray)  # the Numba kernel of the fills below, every
+            if fill_nb:                                                  # pair in one call (accel.py)
+                _limber_fill_interp_rows_nb(NSIZE, accel.rows_2d(gg_.tab, NSIZE, gg_.nell),
+                                            Cl, structs.limits.LMAX_NOLIMBER,
+                                            structs.Ntable.LMAX, lnell, gg_.lim[0], 1.0/gg_.lim[2],
+                                            gg_.nell)
+            for nz in range(0 if fill_nb else NSIZE):  # LIMBER PART
                 C_gg_tomo_limber_fill(nz, structs.limits.LMAX_NOLIMBER, structs.Ntable.LMAX, lnell, Cl[nz])
         legendre_sums(NSIZE, structs.Ntable.Ntheta, lmin, structs.Ntable.LMAX, Pl, Cl, w_vec)
         cache[0] = structs.cosmology.random
@@ -1550,6 +1824,22 @@ def w_gg_tomo(nt: int, ni: int, nj: int, limber: int) -> float:
         log.log_fatal("internal logic error in selecting bin number")
         raise SystemExit(1)
     return w_vec[q]
+
+
+@accel.njit
+def _w_gg_tomo_kernel_nb(Ntheta, lmin, LMAX, xmin, xmax, Pmin, Pmax, Pl):
+    """Numba kernel of w_gg_tomo's loop over (i, l) that builds the bin-averaged kernel of w, in the plain loop's
+    expression.
+
+    Parameters: Ntheta, lmin, LMAX; xmin, xmax [Ntheta]; Pmin, Pmax [Ntheta][LMAX+1]; Pl [Ntheta][LMAX], written at
+        l = lmin..LMAX-1.
+    Returns: nothing.
+    """
+    for i in range(Ntheta):
+        for l in range(lmin, LMAX):
+            tmp = (1.0/(xmin[i] - xmax[i]))*(1. / (4.0 * math.pi))
+            Pl[i, l] = tmp*(Pmin[i, l + 1] - Pmax[i, l + 1]
+                            - Pmin[i, l - 1] + Pmax[i, l - 1])
 
 
 # ---------------------------------------------------------------------------
@@ -2258,6 +2548,8 @@ def create_cosmo_nodes_lens(ni: int, w: object) -> cosmo_nodes:
         split = 1
     if COSMO2D_LENS_SINGLE_RULE:  # #ifdef COSMO2D_LENS_SINGLE_RULE
         split = 0  # the reference: one rule on every bin
+    if settings.is_dc1():
+        split = 0  # Not in 3ab49b0: the June 2025 code's one rule on [amin_lens, amax_lens]
 
     if 0 == split:
         return create_cosmo_nodes(amin, amax, w)
@@ -2579,13 +2871,22 @@ def C_ss_tomo_limber_work(cn: cosmo_nodes, lx: np.ndarray, nell: int, NSIZE: int
     # multipole): KPN[2t] = the node's Limber wavenumbers, KPN[2t+1] = P
     KPN = basics.malloc2d(2*omp.omp_get_max_threads(), nell)
     # OpenMP: parallel for schedule(static) over p (C line 2663)
-    for p in range(cn.npts):
+    src_args = limber_source_args() if accel.USE_NUMBA else None
+    weights_nb = src_args is not None and _limber_source_weights_nb(  # the Numba kernel of the loop over b below
+        cn.npts, cn.data[CN_A], cn.data[CN_FK], cn.data[CN_HOVERH0], cn.data[CN_GROWFAC],
+        structs.redshift.shear_nbin, WC, *src_args)
+    p_nb = False  # the Numba kernel of the P reads below too, when the loop has nothing else to do (no TATT)
+    if weights_nb and structs.nuisance.IA_MODEL != IA.IA_MODEL_TATT:
+        cn_one, npts_one = cosmo_nodes_stack([cn], 1, cn.npts)
+        p_nb = limber_p_nodes_numba(cn_one, npts_one, 1, lx, nell, False, False, np.zeros(1), np.zeros(1),
+                                    KIA[10][None])
+    for p in range(0 if p_nb else cn.npts):
         a = cn.data[CN_A, p]
         fK = cn.data[CN_FK, p]
         hoh0 = cn.data[CN_HOVERH0, p]
         gf = cn.data[CN_GROWFAC, p]
         g4 = gf*gf*gf*gf
-        for b in range(structs.redshift.shear_nbin):
+        for b in range(0 if weights_nb else structs.redshift.shear_nbin):
             WC[0, b, p] = radial_weights.W_kappa(a, fK, b)
             WC[1, b, p] = radial_weights.W_source(a, b, hoh0)
             WC[2, b, p] = IA.IA_A1_Z1(a, gf, b)
@@ -2593,9 +2894,15 @@ def C_ss_tomo_limber_work(cn: cosmo_nodes, lx: np.ndarray, nell: int, NSIZE: int
             WC[4, b, p] = IA.IA_BTA_Z1(a, gf, b)
         kn = KPN[2*omp.omp_get_thread_num()]
         pn = KPN[2*omp.omp_get_thread_num() + 1]
-        for i in range(nell):
-            kn[i] = (lx[i] + 0.5) / fK
+        if accel.USE_NUMBA:  # the loop below as one array operation, element by element the same
+            kn[:nell] = (lx[:nell] + 0.5) / fK
+        else:
+            for i in range(nell):
+                kn[i] = (lx[i] + 0.5) / fK
         cosmo3D.Pdelta_at_a(a, kn, nell, pn)
+        if accel.USE_NUMBA and structs.nuisance.IA_MODEL != IA.IA_MODEL_TATT:
+            KIA[10, :nell, p] = pn[:nell]  # the loop below without TATT: the copy
+            continue
         for i in range(nell):
             ell = lx[i] + 0.5
             k = ell / fK
@@ -2658,78 +2965,84 @@ def C_ss_tomo_limber_work(cn: cosmo_nodes, lx: np.ndarray, nell: int, NSIZE: int
     # (C lines 2752-2829)
     # -----------------------------------------------------------------------
     # OpenMP: parallel for collapse(2) schedule(static) over (i, k) (C line 2752)
-    for i in range(nell):
-        for k in range(NSIZE):
-            Z1NZ = redshift_spline.Z1(k)
-            Z2NZ = redshift_spline.Z2(k)
-            fK = cn.data[CN_FK]
-            dchida = cn.data[CN_DCHIDA]
-            wt = cn.data[CN_WT]
-            PK = KIA[10, i]
-            WK1 = WC[0, Z1NZ]
-            WK2 = WC[0, Z2NZ]
-            WS1 = WC[1, Z1NZ]
-            WS2 = WC[1, Z2NZ]
-            C11 = WC[2, Z1NZ]
-            C12 = WC[2, Z2NZ]
-            C21 = WC[3, Z1NZ]
-            C22 = WC[3, Z2NZ]
-            bta1 = WC[4, Z1NZ]
-            bta2 = WC[4, Z2NZ]
-            tt = KIA[0, i]
-            ta_dE1 = KIA[1, i]
-            ta_dE2 = KIA[2, i]
-            ta = KIA[3, i]
-            mixA = KIA[4, i]
-            mixB = KIA[5, i]
-            mixEE = KIA[6, i]
-            ttbb = KIA[7, i]
-            tabb = KIA[8, i]
-            mixbb = KIA[9, i]
-            l = lx[i]
-            ell = l + 0.5
-            ell4 = ell*ell*ell*ell
-            ell_pf = l*(l-1.)*(l+1.)*(l+2.)/ell4
-            sEE = 0.0; sBB = 0.0
-            if 1 == halo_ia:
-                # PHYSICAL DERIVATION & LOGIC FLOW (Fortuna et al. 2021)
-                #  1. IA leg of bin j: f_rc C1_j P f_2h + P_1h,dI  (red centrals'
-                #     NLA, windowed, plus the satellites' 1-halo term)
-                #  2. EE = WK1 WK2 P - WS1 WK2 leg_1 - WS2 WK1 leg_2
-                #          + WS1 WS2 (f_rc^2 C1_1 C1_2 P f_2h + P_1h,II)
-                #  3. BB = 0 (neither term sources B modes)
-                PKT = KHI[0, i]
-                P1DI = KHI[1, i]
-                P1II = KHI[2, i]
-                frc = FRC
-                # OpenMP: simd reduction(+:sEE) over p; summed in order here (C line 2797)
+    kernels = accel.USE_NUMBA and 0 == halo_ia
+    if kernels:  # the Numba kernel of the loop below (accel.py), without halo-model IA
+        z1_of = np.array([redshift_spline.Z1(k) for k in range(NSIZE)], dtype=np.int64)
+        z2_of = np.array([redshift_spline.Z2(k) for k in range(NSIZE)], dtype=np.int64)
+        _C_ss_tomo_limber_sum_nb(nell, NSIZE, z1_of, z2_of, cn.npts, cn.data, lx, WC, KIA, table)
+    else:
+        for i in range(nell):
+            for k in range(NSIZE):
+                Z1NZ = redshift_spline.Z1(k)
+                Z2NZ = redshift_spline.Z2(k)
+                fK = cn.data[CN_FK]
+                dchida = cn.data[CN_DCHIDA]
+                wt = cn.data[CN_WT]
+                PK = KIA[10, i]
+                WK1 = WC[0, Z1NZ]
+                WK2 = WC[0, Z2NZ]
+                WS1 = WC[1, Z1NZ]
+                WS2 = WC[1, Z2NZ]
+                C11 = WC[2, Z1NZ]
+                C12 = WC[2, Z2NZ]
+                C21 = WC[3, Z1NZ]
+                C22 = WC[3, Z2NZ]
+                bta1 = WC[4, Z1NZ]
+                bta2 = WC[4, Z2NZ]
+                tt = KIA[0, i]
+                ta_dE1 = KIA[1, i]
+                ta_dE2 = KIA[2, i]
+                ta = KIA[3, i]
+                mixA = KIA[4, i]
+                mixB = KIA[5, i]
+                mixEE = KIA[6, i]
+                ttbb = KIA[7, i]
+                tabb = KIA[8, i]
+                mixbb = KIA[9, i]
+                l = lx[i]
+                ell = l + 0.5
+                ell4 = ell*ell*ell*ell
+                ell_pf = l*(l-1.)*(l+1.)*(l+2.)/ell4
+                sEE = 0.0; sBB = 0.0
+                if 1 == halo_ia:
+                    # PHYSICAL DERIVATION & LOGIC FLOW (Fortuna et al. 2021)
+                    #  1. IA leg of bin j: f_rc C1_j P f_2h + P_1h,dI  (red centrals'
+                    #     NLA, windowed, plus the satellites' 1-halo term)
+                    #  2. EE = WK1 WK2 P - WS1 WK2 leg_1 - WS2 WK1 leg_2
+                    #          + WS1 WS2 (f_rc^2 C1_1 C1_2 P f_2h + P_1h,II)
+                    #  3. BB = 0 (neither term sources B modes)
+                    PKT = KHI[0, i]
+                    P1DI = KHI[1, i]
+                    P1II = KHI[2, i]
+                    frc = FRC
+                    # OpenMP: simd reduction(+:sEE) over p; summed in order here (C line 2797)
+                    for p in range(cn.npts):
+                        amp = (dchida[p]/(fK[p]*fK[p]))*ell_pf
+                        leg1 = frc[p]*C11[p]*PKT[p] + P1DI[p]
+                        leg2 = frc[p]*C12[p]*PKT[p] + P1DI[p]
+                        ii = frc[p]*frc[p]*C11[p]*C12[p]*PKT[p] + P1II[p]
+                        ee = (WK1[p]*WK2[p]*PK[p]
+                              - WS1[p]*WK2[p]*leg1
+                              - WS2[p]*WK1[p]*leg2
+                              + WS1[p]*WS2[p]*ii)
+                        sEE += ee*amp*wt[p]
+                    table[0, k, i] = sEE
+                    table[1, k, i] = 0.0
+                    continue
+                # OpenMP: simd reduction(+:sEE, sBB) over p; summed in order here (C line 2813)
                 for p in range(cn.npts):
                     amp = (dchida[p]/(fK[p]*fK[p]))*ell_pf
-                    leg1 = frc[p]*C11[p]*PKT[p] + P1DI[p]
-                    leg2 = frc[p]*C12[p]*PKT[p] + P1DI[p]
-                    ii = frc[p]*frc[p]*C11[p]*C12[p]*PKT[p] + P1II[p]
-                    ee = (WK1[p]*WK2[p]*PK[p]
-                          - WS1[p]*WK2[p]*leg1
-                          - WS2[p]*WK1[p]*leg2
-                          + WS1[p]*WS2[p]*ii)
-                    sEE += ee*amp*wt[p]
+                    sEE += int_for_C_ss_tomo_limber_tatt_EE_core(
+                        PK[p], WK1[p], WK2[p], WS1[p], WS2[p],
+                        C11[p], C12[p], C21[p], C22[p], bta1[p], bta2[p],
+                        tt[p], ta_dE1[p], ta_dE2[p], ta[p],
+                        mixA[p], mixB[p], mixEE[p]) * amp * wt[p]
+                    sBB += int_for_C_ss_tomo_limber_tatt_BB_core(
+                        PK[p], WK1[p], WK2[p], WS1[p], WS2[p],
+                        C11[p], C12[p], C21[p], C22[p], bta1[p], bta2[p],
+                        ttbb[p], tabb[p], mixbb[p]) * amp * wt[p]
                 table[0, k, i] = sEE
-                table[1, k, i] = 0.0
-                continue
-            # OpenMP: simd reduction(+:sEE, sBB) over p; summed in order here (C line 2813)
-            for p in range(cn.npts):
-                amp = (dchida[p]/(fK[p]*fK[p]))*ell_pf
-                sEE += int_for_C_ss_tomo_limber_tatt_EE_core(
-                    PK[p], WK1[p], WK2[p], WS1[p], WS2[p],
-                    C11[p], C12[p], C21[p], C22[p], bta1[p], bta2[p],
-                    tt[p], ta_dE1[p], ta_dE2[p], ta[p],
-                    mixA[p], mixB[p], mixEE[p]) * amp * wt[p]
-                sBB += int_for_C_ss_tomo_limber_tatt_BB_core(
-                    PK[p], WK1[p], WK2[p], WS1[p], WS2[p],
-                    C11[p], C12[p], C21[p], C22[p], bta1[p], bta2[p],
-                    ttbb[p], tabb[p], mixbb[p]) * amp * wt[p]
-            table[0, k, i] = sEE
-            table[1, k, i] = sBB
+                table[1, k, i] = sBB
 
     # The scratch arrays (C lines 2830-2836).
     # free(WC): nothing in Python
@@ -2743,6 +3056,46 @@ def C_ss_tomo_limber_work(cn: cosmo_nodes, lx: np.ndarray, nell: int, NSIZE: int
         KHI = None
         # free(FRC): nothing in Python
         FRC = None
+
+
+# Twins of the integrand cores for the Numba kernels (accel.py): the same functions, compiled.
+_int_for_C_ss_tomo_limber_tatt_EE_core_nb = accel.njit_inline(int_for_C_ss_tomo_limber_tatt_EE_core)
+_int_for_C_ss_tomo_limber_tatt_BB_core_nb = accel.njit_inline(int_for_C_ss_tomo_limber_tatt_BB_core)
+
+
+@accel.njit
+def _C_ss_tomo_limber_sum_nb(nell, NSIZE, z1_of, z2_of, npts, cn, lx, WC, KIA, table):
+    """Numba kernel of C_ss_tomo_limber_work's main loop without halo-model IA: the Limber sums of EE and BB over the
+    nodes, in increasing p, through the twins of the integrand cores, as the plain loop adds them.
+
+    Parameters: nell, NSIZE; z1_of, z2_of [NSIZE]: Z1 and Z2 of each pair; npts and cn [CN_NPARAMS][npts]: the
+        nodes; lx [nell]; WC [5][nsource][>=npts]; KIA [11][nell][>=npts]; table [2][NSIZE][nell], written.
+    Returns: nothing.
+    """
+    for i in range(nell):
+        for k in range(NSIZE):
+            z1 = z1_of[k]
+            z2 = z2_of[k]
+            l = lx[i]
+            ell = l + 0.5
+            ell4 = ell*ell*ell*ell
+            ell_pf = l*(l-1.)*(l+1.)*(l+2.)/ell4
+            sEE = 0.0
+            sBB = 0.0
+            for p in range(npts):
+                fK = cn[CN_FK, p]
+                amp = (cn[CN_DCHIDA, p]/(fK*fK))*ell_pf
+                sEE += _int_for_C_ss_tomo_limber_tatt_EE_core_nb(
+                    KIA[10, i, p], WC[0, z1, p], WC[0, z2, p], WC[1, z1, p], WC[1, z2, p],
+                    WC[2, z1, p], WC[2, z2, p], WC[3, z1, p], WC[3, z2, p], WC[4, z1, p], WC[4, z2, p],
+                    KIA[0, i, p], KIA[1, i, p], KIA[2, i, p], KIA[3, i, p],
+                    KIA[4, i, p], KIA[5, i, p], KIA[6, i, p]) * amp * cn[CN_WT, p]
+                sBB += _int_for_C_ss_tomo_limber_tatt_BB_core_nb(
+                    KIA[10, i, p], WC[0, z1, p], WC[0, z2, p], WC[1, z1, p], WC[1, z2, p],
+                    WC[2, z1, p], WC[2, z2, p], WC[3, z1, p], WC[3, z2, p], WC[4, z1, p], WC[4, z2, p],
+                    KIA[7, i, p], KIA[8, i, p], KIA[9, i, p]) * amp * cn[CN_WT, p]
+            table[0, k, i] = sEE
+            table[1, k, i] = sBB
 
 
 # ---------------------------------------------------------------------------
@@ -2797,7 +3150,7 @@ def C_ss_tomo_limber_nointerp_ells(ells: np.ndarray, nell: int, NSIZE: int, out_
         # Gauss-Legendre order in the ladder below; only abs() is ever
         # read - here and in every other ladder of this form.
         hdi = abs(structs.Ntable.high_def_integration)
-        szint = (96 if (0 == hdi) else
+        szint = (60 + 50*structs.Ntable.high_def_integration if settings.is_dc1() else 96 if (0 == hdi) else
                  128 if (1 == hdi) else
                  256 if (2 == hdi) else
                  512 if (3 == hdi) else
@@ -3392,7 +3745,7 @@ def C_ss_tomo_limber(l: float, ni: int, nj: int, EE: int) -> float:
 
         # The Gauss-Legendre rule (C lines 3471-3480).
         hdi = abs(structs.Ntable.high_def_integration)
-        szint = (96 if (0 == hdi) else
+        szint = (60 + 50*structs.Ntable.high_def_integration if settings.is_dc1() else 96 if (0 == hdi) else
                  128 if (1 == hdi) else
                  256 if (2 == hdi) else
                  512 if (3 == hdi) else
@@ -3531,8 +3884,12 @@ def C_ss_tomo_limber(l: float, ni: int, nj: int, EE: int) -> float:
 
             hc = dlnc
             inv_hc = 1.0/dlnc
+            dense_nb = accel.USE_NUMBA  # the Numba kernel of the two loops below (accel.py)
+            for c in range(2 if dense_nb else 0):
+                _limber_coarse_to_dense_nb(structs.tomo.shear_Npowerspectra, ncoarse, nell, hc, inv_hc, qidx, qdel,
+                                           tabc[c], cspl[c], table[c])
             # OpenMP: parallel for collapse(2) schedule(static) over (c, nz) (C line 3599)
-            for c in range(2):
+            for c in range(0 if dense_nb else 2):
                 for nz in range(structs.tomo.shear_Npowerspectra):
                     basics.spline_coeffs_uniform(tabc[c, nz], ncoarse, hc, cspl[c, nz])
             # Upsampling. On interval [x_j, x_j + h] the house spline
@@ -3556,7 +3913,7 @@ def C_ss_tomo_limber(l: float, ni: int, nj: int, EE: int) -> float:
             # each fine node's precomputed interval j and offset dx.
             # (C lines 3624-3638)
             # OpenMP: parallel for collapse(3) schedule(static) over (c, nz, i) (C line 3624)
-            for c in range(2):
+            for c in range(0 if dense_nb else 2):
                 for nz in range(structs.tomo.shear_Npowerspectra):
                     for i in range(nell):
                         y = tabc[c, nz]
@@ -4100,7 +4457,17 @@ def C_gs_tomo_limber_work(cn_all: list, lx: np.ndarray, ell_prefactor: np.ndarra
     # -----------------------------------------------------------------------
     # OpenMP: for collapse(2) schedule(static) nowait over (zl, p) (C line 4210)
     # (C lines 4211-4238)
-    for zl in range(structs.redshift.clustering_nbin):
+    weights_nb = False
+    if accel.USE_NUMBA and 0 == nonlinear_bias:  # the Numba kernels of the loop below (accel.py), when they cover it
+        nlens = structs.redshift.clustering_nbin
+        cn_stack, npts_all = cosmo_nodes_stack(cn_all, nlens, npts_max)
+        src_args = limber_source_args()
+        weights_nb = src_args is not None and limber_lens_weights_numba(cn_stack, npts_all, nlens, WB)
+        for zl in range(nlens if weights_nb else 0):
+            weights_nb = weights_nb and _limber_source_weights_nb(
+                npts_all[zl], cn_stack[zl, CN_A], cn_stack[zl, CN_FK], cn_stack[zl, CN_HOVERH0],
+                cn_stack[zl, CN_GROWFAC], structs.redshift.shear_nbin, WC[:, zl], *src_args)
+    for zl in range(0 if weights_nb else structs.redshift.clustering_nbin):
         for p in range(npts_max):
             cn = cn_all[zl]
             if p >= cn.npts:
@@ -4132,7 +4499,15 @@ def C_gs_tomo_limber_work(cn_all: list, lx: np.ndarray, ell_prefactor: np.ndarra
     # -----------------------------------------------------------------------
     # OpenMP: for collapse(2) schedule(static) over (zl, p) (C line 4245)
     # (C lines 4246-4327)
-    for zl in range(structs.redshift.clustering_nbin):
+    p_nb = False
+    if accel.USE_NUMBA and 0 == hod and 0 == rsd and not tatt and 0 == nonlinear_bias:  # the Numba kernel of the
+        nlens = structs.redshift.clustering_nbin                                         # loop below (accel.py)
+        cn_stack, npts_all = cosmo_nodes_stack(cn_all, nlens, npts_max)
+        p_nb = table is None or limber_p_nodes_numba(cn_stack, npts_all, nlens, lx, nell, False, False, apivw,
+                                                     invgf2w, KIA[0])
+        if p_nb and table_lin is not None:
+            p_nb = limber_p_nodes_numba(cn_stack, npts_all, nlens, lx, nell, True, True, apivw, invgf2w, KIA[9])
+    for zl in range(0 if p_nb else structs.redshift.clustering_nbin):
         for p in range(npts_max):
             cn = cn_all[zl]
             if p >= cn.npts:
@@ -4141,12 +4516,23 @@ def C_gs_tomo_limber_work(cn_all: list, lx: np.ndarray, ell_prefactor: np.ndarra
             kn = KPN[3*omp.omp_get_thread_num()]
             pn = KPN[3*omp.omp_get_thread_num() + 1]
             pl = KPN[3*omp.omp_get_thread_num() + 2]
-            for i in range(nell):
-                kn[i] = (lx[i] + 0.5) / cn.data[CN_FK][p]
+            if accel.USE_NUMBA:  # the loop below as one array operation, element by element the same
+                kn[:nell] = (lx[:nell] + 0.5) / cn.data[CN_FK][p]
+            else:
+                for i in range(nell):
+                    kn[i] = (lx[i] + 0.5) / cn.data[CN_FK][p]
             if table is not None:
                 cosmo3D.Pdelta_at_a(cn.data[CN_A][p], kn, nell, pn)
             if table_lin is not None:
                 cosmo3D.p_lin_at_a(apivw[zl], kn, nell, pl)
+            if accel.USE_NUMBA and 0 == hod and 0 == rsd and not tatt and 0 == nonlinear_bias:
+                # the loop below with HOD, RSD, TATT, and the one-loop bias off: the two copies, as array operations
+                gf = cn.data[CN_GROWFAC][p]
+                if table is not None:
+                    KIA[0, zl, :nell, p] = pn[:nell]
+                if table_lin is not None:
+                    KIA[9, zl, :nell, p] = gf*gf*invgf2w[zl]*pl[:nell]
+                continue
             for i in range(nell):
                 a = cn.data[CN_A][p]
                 fK = cn.data[CN_FK][p]
@@ -4239,109 +4625,120 @@ def C_gs_tomo_limber_work(cn_all: list, lx: np.ndarray, ell_prefactor: np.ndarra
     # -----------------------------------------------------------------------
     # OpenMP: parallel for collapse(2) schedule(static) over (j, i) (C line 4375)
     # (C lines 4376-4488)
-    for j in range(structs.tomo.ggl_Npowerspectra):
-        for i in range(nell):
-            ZLNZ = redshift_spline.ZL(j)
-            ZSNZ = redshift_spline.ZS(j)
-            cn = cn_all[ZLNZ]
-            npts = cn.npts  # the nodes of this pair's lens bin
+    kernels = accel.USE_NUMBA and 0 == hod and 0 == halo_ia
+    if kernels:  # the Numba kernel of the loop below (accel.py), for its last branch
+        npairs = structs.tomo.ggl_Npowerspectra
+        zl_of = np.array([redshift_spline.ZL(j) for j in range(npairs)], dtype=np.int64)
+        zs_of = np.array([redshift_spline.ZS(j) for j in range(npairs)], dtype=np.int64)
+        cn_stack, npts_all = cosmo_nodes_stack(cn_all, structs.redshift.clustering_nbin, npts_max)
+        _C_gs_tomo_limber_sum_nb(npairs, nell, zl_of, zs_of, npts_all, cn_stack, lx, ell_prefactor, ell_prefactor2,
+                                 WB, WC, KIA, table if table is not None else np.empty((0, 0)),
+                                 table_lin if table_lin is not None else np.empty((0, 0)),
+                                 table is not None, table_lin is not None)
+    else:
+        for j in range(structs.tomo.ggl_Npowerspectra):
+            for i in range(nell):
+                ZLNZ = redshift_spline.ZL(j)
+                ZSNZ = redshift_spline.ZS(j)
+                cn = cn_all[ZLNZ]
+                npts = cn.npts  # the nodes of this pair's lens bin
 
-            ell = lx[i] + 0.5
-            ep = ell_prefactor[i]
-            ep2 = ell_prefactor2[i]
+                ell = lx[i] + 0.5
+                ep = ell_prefactor[i]
+                ep2 = ell_prefactor2[i]
 
-            fK = cn.data[CN_FK]
-            growfac = cn.data[CN_GROWFAC]
-            dchida = cn.data[CN_DCHIDA]
-            wt = cn.data[CN_WT]
+                fK = cn.data[CN_FK]
+                growfac = cn.data[CN_GROWFAC]
+                dchida = cn.data[CN_DCHIDA]
+                wt = cn.data[CN_WT]
 
-            WK = WC[0, ZLNZ, ZSNZ]
-            WS = WC[1, ZLNZ, ZSNZ]
-            C1 = WC[2, ZLNZ, ZSNZ]
-            C2 = WC[3, ZLNZ, ZSNZ]
-            BTA = WC[4, ZLNZ, ZSNZ]
+                WK = WC[0, ZLNZ, ZSNZ]
+                WS = WC[1, ZLNZ, ZSNZ]
+                C1 = WC[2, ZLNZ, ZSNZ]
+                C2 = WC[3, ZLNZ, ZSNZ]
+                BTA = WC[4, ZLNZ, ZSNZ]
 
-            WRSD = KIA[1, ZLNZ, i]
-            WGAL = WB[0, ZLNZ]
-            WMAG = WB[1, ZLNZ]
-            b1 = WB[2, ZLNZ]
-            bmag = WB[3, ZLNZ]
+                WRSD = KIA[1, ZLNZ, i]
+                WGAL = WB[0, ZLNZ]
+                WMAG = WB[1, ZLNZ]
+                b1 = WB[2, ZLNZ]
+                bmag = WB[3, ZLNZ]
 
-            # o = 0: the full model into table; o = 1: the linear term into
-            # table_lin (PK = the separable P_lin, the one-loop bias and TATT
-            # inputs at zero; no HOD and no halo IA, so always the plain sum)
-            for o in range(2):
-                out = table if (0 == o) else table_lin
-                if out is None:
-                    continue
-                b2 = WB[4, ZLNZ] if (0 == o) else ZERO
-                bs2 = WB[5, ZLNZ] if (0 == o) else ZERO
-                b3 = WB[6, ZLNZ] if (0 == o) else ZERO
-                bk = WB[7, ZLNZ] if (0 == o) else ZERO
+                # o = 0: the full model into table; o = 1: the linear term into
+                # table_lin (PK = the separable P_lin, the one-loop bias and TATT
+                # inputs at zero; no HOD and no halo IA, so always the plain sum)
+                for o in range(2):
+                    out = table if (0 == o) else table_lin
+                    if out is None:
+                        continue
+                    b2 = WB[4, ZLNZ] if (0 == o) else ZERO
+                    bs2 = WB[5, ZLNZ] if (0 == o) else ZERO
+                    b3 = WB[6, ZLNZ] if (0 == o) else ZERO
+                    bk = WB[7, ZLNZ] if (0 == o) else ZERO
 
-                PK = KIA[0, ZLNZ, i] if (0 == o) else KIA[9, ZLNZ, i]
-                mixA = KIA[2, ZLNZ, i] if (0 == o) else ZERO
-                mixB = KIA[3, ZLNZ, i] if (0 == o) else ZERO
-                ta_dE1 = KIA[4, ZLNZ, i] if (0 == o) else ZERO
-                ta_dE2 = KIA[5, ZLNZ, i] if (0 == o) else ZERO
-                d1d2 = KIA[6, ZLNZ, i] if (0 == o) else ZERO
-                d1s2 = KIA[7, ZLNZ, i] if (0 == o) else ZERO
-                d1p3 = KIA[8, ZLNZ, i] if (0 == o) else ZERO
+                    PK = KIA[0, ZLNZ, i] if (0 == o) else KIA[9, ZLNZ, i]
+                    mixA = KIA[2, ZLNZ, i] if (0 == o) else ZERO
+                    mixB = KIA[3, ZLNZ, i] if (0 == o) else ZERO
+                    ta_dE1 = KIA[4, ZLNZ, i] if (0 == o) else ZERO
+                    ta_dE2 = KIA[5, ZLNZ, i] if (0 == o) else ZERO
+                    d1d2 = KIA[6, ZLNZ, i] if (0 == o) else ZERO
+                    d1s2 = KIA[7, ZLNZ, i] if (0 == o) else ZERO
+                    d1p3 = KIA[8, ZLNZ, i] if (0 == o) else ZERO
 
-                sum = 0.0
-                if 0 == o and 1 == hod:
-                    # PHYSICAL DERIVATION & LOGIC FLOW
-                    # 1. lens leg = W_gal p_gm + W_mag ell_prefactor b_mag P_delta
-                    #    (bias inside p_gm; magnification traces matter)
-                    # 2. source leg = W_kappa - W_source C1           (NLA only)
-                    # 3. C_l^gs = sum_p lens x source x (dchi/da) ep2 w_p / f_K^2
-                    PGM = KH[0, ZLNZ, i]
-                    # OpenMP: simd reduction(+:sum) (C line 4434); summed in order here
-                    for p in range(npts):
-                        amp = (dchida[p]/(fK[p]*fK[p]))*ep2
-                        lens = WGAL[p]*PGM[p] + WMAG[p]*ep*bmag[p]*PK[p]
-                        ans = lens*(WK[p] - WS[p]*C1[p])
-                        sum += ans*amp*wt[p]
-                elif 0 == o and 1 == halo_ia:
-                    # PHYSICAL DERIVATION & LOGIC FLOW (Fortuna et al. 2021)
-                    # 1. lens leg = WGAL b1 + WMAG ep bmag + WRSD (perturbative)
-                    # 2. source leg = WK P - WS (f_rc C1 P f_2h + P_1h,dI)
-                    # 3. C_l^gs = sum_p [lens x source + WGAL oneloop (WK - WS f_rc
-                    #    C1)] (dchi/da) ep2 w_p / f_K^2 - the one-loop bias meets
-                    #    the tree-level IA only, as in the NLA core
-                    PKT = KHI[0, ZLNZ, i]
-                    P1DI = KHI[1, ZLNZ, i]
-                    frc = FRC[ZLNZ]
-                    # OpenMP: simd reduction(+:sum) (C line 4452); summed in order here
-                    for p in range(npts):
-                        g4 = growfac[p]*growfac[p]*growfac[p]*growfac[p]
-                        k = ell / fK[p]
-                        amp = (dchida[p]/(fK[p]*fK[p]))*ep2
-                        b1l = int_for_C_gs_tomo_limber_bias_oneloop_core(k, PK[p], g4,
-                                                                         b2[p], bs2[p], b3[p], bk[p], d1d2[p],
-                                                                         d1s2[p], d1p3[p])
-                        ia = frc[p]*C1[p]*PKT[p] + P1DI[p]
-                        lens = WGAL[p]*b1[p] + WMAG[p]*ep*bmag[p] + WRSD[p]
-                        source = WK[p]*PK[p] - WS[p]*ia
-                        ans = (lens*source
-                               + WGAL[p]*b1l*(WK[p] - WS[p]*frc[p]*C1[p]))
-                        sum += ans*amp*wt[p]
-                else:
-                    # OpenMP: simd reduction(+:sum) (C line 4469); summed in order here
-                    for p in range(npts):
-                        g4 = growfac[p]*growfac[p]*growfac[p]*growfac[p]
-                        k = ell / fK[p]
-                        amp = (dchida[p]/(fK[p]*fK[p]))*ep2
-                        b1l = int_for_C_gs_tomo_limber_bias_oneloop_core(k, PK[p], g4,
-                                                                         b2[p], bs2[p], b3[p], bk[p], d1d2[p],
-                                                                         d1s2[p], d1p3[p])
-                        ans = int_for_C_gs_tomo_limber_tatt_core(PK[p], WK[p], WS[p],
-                                                                 WGAL[p], WMAG[p], WRSD[p], C1[p], C2[p], BTA[p],
-                                                                 g4*ta_dE1[p], g4*ta_dE2[p], g4*mixA[p],
-                                                                 g4*mixB[p],
-                                                                 b1[p], bmag[p], b1l, ep)
-                        sum += ans*amp*wt[p]
-                out[j, i] = sum
+                    sum = 0.0
+                    if 0 == o and 1 == hod:
+                        # PHYSICAL DERIVATION & LOGIC FLOW
+                        # 1. lens leg = W_gal p_gm + W_mag ell_prefactor b_mag P_delta
+                        #    (bias inside p_gm; magnification traces matter)
+                        # 2. source leg = W_kappa - W_source C1           (NLA only)
+                        # 3. C_l^gs = sum_p lens x source x (dchi/da) ep2 w_p / f_K^2
+                        PGM = KH[0, ZLNZ, i]
+                        # OpenMP: simd reduction(+:sum) (C line 4434); summed in order here
+                        for p in range(npts):
+                            amp = (dchida[p]/(fK[p]*fK[p]))*ep2
+                            lens = WGAL[p]*PGM[p] + WMAG[p]*ep*bmag[p]*PK[p]
+                            ans = lens*(WK[p] - WS[p]*C1[p])
+                            sum += ans*amp*wt[p]
+                    elif 0 == o and 1 == halo_ia:
+                        # PHYSICAL DERIVATION & LOGIC FLOW (Fortuna et al. 2021)
+                        # 1. lens leg = WGAL b1 + WMAG ep bmag + WRSD (perturbative)
+                        # 2. source leg = WK P - WS (f_rc C1 P f_2h + P_1h,dI)
+                        # 3. C_l^gs = sum_p [lens x source + WGAL oneloop (WK - WS f_rc
+                        #    C1)] (dchi/da) ep2 w_p / f_K^2 - the one-loop bias meets
+                        #    the tree-level IA only, as in the NLA core
+                        PKT = KHI[0, ZLNZ, i]
+                        P1DI = KHI[1, ZLNZ, i]
+                        frc = FRC[ZLNZ]
+                        # OpenMP: simd reduction(+:sum) (C line 4452); summed in order here
+                        for p in range(npts):
+                            g4 = growfac[p]*growfac[p]*growfac[p]*growfac[p]
+                            k = ell / fK[p]
+                            amp = (dchida[p]/(fK[p]*fK[p]))*ep2
+                            b1l = int_for_C_gs_tomo_limber_bias_oneloop_core(k, PK[p], g4,
+                                                                             b2[p], bs2[p], b3[p], bk[p], d1d2[p],
+                                                                             d1s2[p], d1p3[p])
+                            ia = frc[p]*C1[p]*PKT[p] + P1DI[p]
+                            lens = WGAL[p]*b1[p] + WMAG[p]*ep*bmag[p] + WRSD[p]
+                            source = WK[p]*PK[p] - WS[p]*ia
+                            ans = (lens*source
+                                   + WGAL[p]*b1l*(WK[p] - WS[p]*frc[p]*C1[p]))
+                            sum += ans*amp*wt[p]
+                    else:
+                        # OpenMP: simd reduction(+:sum) (C line 4469); summed in order here
+                        for p in range(npts):
+                            g4 = growfac[p]*growfac[p]*growfac[p]*growfac[p]
+                            k = ell / fK[p]
+                            amp = (dchida[p]/(fK[p]*fK[p]))*ep2
+                            b1l = int_for_C_gs_tomo_limber_bias_oneloop_core(k, PK[p], g4,
+                                                                             b2[p], bs2[p], b3[p], bk[p], d1d2[p],
+                                                                             d1s2[p], d1p3[p])
+                            ans = int_for_C_gs_tomo_limber_tatt_core(PK[p], WK[p], WS[p],
+                                                                     WGAL[p], WMAG[p], WRSD[p], C1[p], C2[p], BTA[p],
+                                                                     g4*ta_dE1[p], g4*ta_dE2[p], g4*mixA[p],
+                                                                     g4*mixB[p],
+                                                                     b1[p], bmag[p], b1l, ep)
+                            sum += ans*amp*wt[p]
+                    out[j, i] = sum
 
     # free(WB), free(WC), free(KIA), free(KPN), free(ZERO), free(KH), free(KHI), free(FRC): nothing in Python
     # (C lines 4489-4496)
@@ -4351,6 +4748,65 @@ def C_gs_tomo_limber_work(cn_all: list, lx: np.ndarray, ell_prefactor: np.ndarra
     if KHI is not None:
         KHI = None
         FRC = None
+
+
+# Twins of the integrand cores for the Numba kernels (accel.py): the same functions, compiled.
+_int_for_C_gs_tomo_limber_bias_oneloop_core_nb = accel.njit_inline(int_for_C_gs_tomo_limber_bias_oneloop_core)
+_int_for_C_gs_tomo_limber_tatt_core_nb = accel.njit_inline(int_for_C_gs_tomo_limber_tatt_core)
+
+
+@accel.njit
+def _C_gs_tomo_limber_sum_nb(npairs, nell, zl_of, zs_of, npts, cn, lx, ell_prefactor, ell_prefactor2, WB, WC, KIA,
+                             table, table_lin, do_table, do_lin):
+    """Numba kernel of C_gs_tomo_limber_work's main loop, its last branch (no HOD, no halo-model IA): the Limber
+    sums over the lens bin's nodes, in increasing p, through the twins of the integrand cores, as the plain loop
+    adds them; the linear term reads zeros for the one-loop bias and TATT inputs, as the plain loop's ZERO.
+
+    Parameters: npairs, nell; zl_of, zs_of [npairs]: ZL and ZS of each pair; npts, cn: the nodes of the lens bins
+        (cosmo_nodes_stack); lx, ell_prefactor, ell_prefactor2 [nell]; WB [10][nlens][>=npts_max]; WC
+        [5][nlens][nsource][>=npts_max]; KIA [10][nlens][nell][>=npts_max]; table, table_lin [npairs][nell], written
+        when do_table, do_lin.
+    Returns: nothing.
+    """
+    for j in range(npairs):
+        for i in range(nell):
+            zl = zl_of[j]
+            zs = zs_of[j]
+            ell = lx[i] + 0.5
+            ep = ell_prefactor[i]
+            ep2 = ell_prefactor2[i]
+            for o in range(2):
+                if (o == 0 and not do_table) or (o == 1 and not do_lin):
+                    continue
+                sum = 0.0
+                for p in range(npts[zl]):
+                    fK = cn[zl, CN_FK, p]
+                    growfac = cn[zl, CN_GROWFAC, p]
+                    if o == 0:
+                        b2 = WB[4, zl, p]; bs2 = WB[5, zl, p]; b3 = WB[6, zl, p]; bk = WB[7, zl, p]
+                        PK = KIA[0, zl, i, p]
+                        mixA = KIA[2, zl, i, p]; mixB = KIA[3, zl, i, p]
+                        ta_dE1 = KIA[4, zl, i, p]; ta_dE2 = KIA[5, zl, i, p]
+                        d1d2 = KIA[6, zl, i, p]; d1s2 = KIA[7, zl, i, p]; d1p3 = KIA[8, zl, i, p]
+                    else:
+                        b2 = 0.0; bs2 = 0.0; b3 = 0.0; bk = 0.0
+                        PK = KIA[9, zl, i, p]
+                        mixA = 0.0; mixB = 0.0; ta_dE1 = 0.0; ta_dE2 = 0.0
+                        d1d2 = 0.0; d1s2 = 0.0; d1p3 = 0.0
+                    g4 = growfac*growfac*growfac*growfac
+                    k = ell / fK
+                    amp = (cn[zl, CN_DCHIDA, p]/(fK*fK))*ep2
+                    b1l = _int_for_C_gs_tomo_limber_bias_oneloop_core_nb(k, PK, g4, b2, bs2, b3, bk, d1d2, d1s2, d1p3)
+                    ans = _int_for_C_gs_tomo_limber_tatt_core_nb(PK, WC[0, zl, zs, p], WC[1, zl, zs, p],
+                                                                 WB[0, zl, p], WB[1, zl, p], KIA[1, zl, i, p],
+                                                                 WC[2, zl, zs, p], WC[3, zl, zs, p], WC[4, zl, zs, p],
+                                                                 g4*ta_dE1, g4*ta_dE2, g4*mixA, g4*mixB,
+                                                                 WB[2, zl, p], WB[3, zl, p], b1l, ep)
+                    sum += ans*amp*cn[zl, CN_WT, p]
+                if o == 0:
+                    table[j, i] = sum
+                else:
+                    table_lin[j, i] = sum
 
 
 # ---------------------------------------------------------------------------
@@ -4419,7 +4875,7 @@ def C_gs_tomo_limber_nl_lin_nointerp_ells(ells: np.ndarray, nell: int, NSIZE: in
     # The Gauss-Legendre rule, rebuilt on Ntable.random (C lines 4555-4567).
     if _C_gs_tomo_limber_nl_lin_nointerp_ells_w is None or basics.fdiff2(cache[0], structs.Ntable.random):
         hdi = abs(structs.Ntable.high_def_integration)
-        szint = (64 if (0 == hdi) else
+        szint = (60 + 50*structs.Ntable.high_def_integration if settings.is_dc1() else 64 if (0 == hdi) else
                  128 if (1 == hdi) else
                  256 if (2 == hdi) else
                  512 if (3 == hdi) else
@@ -4724,7 +5180,7 @@ def C_gs_tomo_limber(l: float, ni: int, nj: int) -> float:
 
         # The Gauss-Legendre rule (C lines 4841-4851).
         hdi = abs(structs.Ntable.high_def_integration)
-        szint = (64 if (0 == hdi) else
+        szint = (60 + 50*structs.Ntable.high_def_integration if settings.is_dc1() else 64 if (0 == hdi) else
                  128 if (1 == hdi) else
                  256 if (2 == hdi) else
                  512 if (3 == hdi) else
@@ -4911,8 +5367,12 @@ def C_gs_tomo_limber(l: float, ni: int, nj: int) -> float:
 
             hc = _C_gs_tomo_limber_dlnc
             inv_hc = 1.0/_C_gs_tomo_limber_dlnc
+            dense_nb = accel.USE_NUMBA  # the Numba kernel of the two loops below (accel.py)
+            if dense_nb:
+                _limber_coarse_to_dense_nb(structs.tomo.ggl_Npowerspectra, ncoarse, nell, hc, inv_hc, qidx, qdel,
+                                           tabc, cspl, table)
             # OpenMP: parallel for schedule(static) over nz (C line 5011)
-            for nz in range(structs.tomo.ggl_Npowerspectra):
+            for nz in range(0 if dense_nb else structs.tomo.ggl_Npowerspectra):
                 basics.spline_coeffs_uniform(tabc[nz], ncoarse, hc, cspl[nz])
             # Upsampling. On interval [x_j, x_j + h] the house spline
             # (spline_coeffs_uniform) is the cubic
@@ -4935,7 +5395,7 @@ def C_gs_tomo_limber(l: float, ni: int, nj: int) -> float:
             # each fine node's precomputed interval j and offset dx.
             # OpenMP: parallel for collapse(2) schedule(static) over (nz, i) (C line 5034)
             # (C lines 5035-5045)
-            for nz in range(structs.tomo.ggl_Npowerspectra):
+            for nz in range(0 if dense_nb else structs.tomo.ggl_Npowerspectra):
                 for i in range(nell):
                     y = tabc[nz]
                     cc = cspl[nz]
@@ -5310,7 +5770,8 @@ def C_gg_tomo_limber_work(cn_all: list, lx: np.ndarray, ell_prefactor: np.ndarra
     invgf2w = np.empty(structs.MAX_SIZE_ARRAYS)  # uninitialized in C
     if table_lin is not None:
         for i in range(nbin):
-            if COSMO2D_FKEM_PIVOT_Z0:  # #ifdef COSMO2D_FKEM_PIVOT_Z0 (not defined in the build)
+            # Not in the C: settings.cosmolike_version "dc1" keeps the z = 0 anchor (before 3c9ed69).
+            if COSMO2D_FKEM_PIVOT_Z0 or settings.is_dc1():  # #ifdef COSMO2D_FKEM_PIVOT_Z0 (not defined in the build)
                 apivw[i] = 1.0
             else:
                 apivw[i] = 1.0/(1.0 + redshift_spline.zmean(i))
@@ -5329,7 +5790,11 @@ def C_gg_tomo_limber_work(cn_all: list, lx: np.ndarray, ell_prefactor: np.ndarra
     # -----------------------------------------------------------------------
     # OpenMP: for collapse(2) schedule(static) nowait over (zl, p) (C line 5476)
     # (C lines 5477-5497)
-    for zl in range(nbin):
+    weights_nb = False
+    if accel.USE_NUMBA and 0 == nonlinear_bias:  # the Numba kernel of the loop below (accel.py), when it covers it
+        cn_stack, npts_all = cosmo_nodes_stack(cn_all, nbin, npts_max)
+        weights_nb = limber_lens_weights_numba(cn_stack, npts_all, nbin, WB)
+    for zl in range(0 if weights_nb else nbin):
         for p in range(npts_max):
             cn = cn_all[zl]
             if p >= cn.npts:
@@ -5354,19 +5819,36 @@ def C_gg_tomo_limber_work(cn_all: list, lx: np.ndarray, ell_prefactor: np.ndarra
     # -----------------------------------------------------------------------
     # OpenMP: for collapse(2) schedule(static) nowait over (zl, p) (C line 5503)
     # (C lines 5504-5537)
-    for zl in range(nbin):
+    p_nb = False
+    if accel.USE_NUMBA:  # the Numba kernel of the loop below (accel.py), when it covers it
+        cn_stack, npts_all = cosmo_nodes_stack(cn_all, nbin, npts_max)
+        p_nb = table is None or limber_p_nodes_numba(cn_stack, npts_all, nbin, lx, nell, False, False, apivw,
+                                                     invgf2w, KG[0])
+        if p_nb and table_lin is not None:
+            if settings.is_dc1():
+                p_nb = limber_p_nodes_numba(cn_stack, npts_all, nbin, lx, nell, True, False, apivw, invgf2w, KG[3])
+            else:
+                p_nb = limber_p_nodes_numba(cn_stack, npts_all, nbin, lx, nell, True, True, apivw, invgf2w, KG[3])
+    for zl in range(0 if p_nb else nbin):
         for p in range(npts_max):
             cn = cn_all[zl]
             if p >= cn.npts:
                 continue  # padding node: bin zl has fewer nodes
             kn = KPN[2*omp.omp_get_thread_num()]
             pn = KPN[2*omp.omp_get_thread_num() + 1]
-            for i in range(nell):
-                kn[i] = (lx[i] + 0.5)/cn.data[CN_FK][p]
+            vec = accel.USE_NUMBA  # the loops over i below as array operations, element by element the same
+            if vec:
+                kn[:nell] = (lx[:nell] + 0.5)/cn.data[CN_FK][p]
+            else:
+                for i in range(nell):
+                    kn[i] = (lx[i] + 0.5)/cn.data[CN_FK][p]
             if table is not None:
                 cosmo3D.Pdelta_at_a(cn.data[CN_A][p], kn, nell, pn)
-                for i in range(nell):
-                    KG[0, zl, i, p] = pn[i]
+                if vec:
+                    KG[0, zl, :nell, p] = pn[:nell]
+                else:
+                    for i in range(nell):
+                        KG[0, zl, i, p] = pn[i]
             if table_lin is not None:
                 # Linear term: the separable spectrum of the FFTLog term of
                 # C_cl_tomo, (D(a)/D(a_piv))^2 * P_lin(k, a_piv) anchored per
@@ -5378,9 +5860,23 @@ def C_gg_tomo_limber_work(cn_all: list, lx: np.ndarray, ell_prefactor: np.ndarra
                 # scale-dependent part lives in the Limber P_delta term,
                 # where the FKEM split puts it.
                 gf = cn.data[CN_GROWFAC][p]
-                cosmo3D.p_lin_at_a(apivw[zl], kn, nell, pn)
-                for i in range(nell):
-                    KG[3, zl, i, p] = gf*gf*invgf2w[zl]*pn[i]
+                if settings.is_dc1():
+                    # Not in the C: settings.cosmolike_version "dc1" restores the June 2025 linear term, CAMB's
+                    # P_lin(k, a) at the node, scale-dependent growth included (before core 0082374, "cosmo2D:
+                    # separable growth in the subtracted Limber term of non-Limber C_gg," Sep 28, 2026).
+                    cosmo3D.p_lin_at_a(cn.data[CN_A][p], kn, nell, pn)
+                    if vec:
+                        KG[3, zl, :nell, p] = pn[:nell]
+                    else:
+                        for i in range(nell):
+                            KG[3, zl, i, p] = pn[i]
+                else:
+                    cosmo3D.p_lin_at_a(apivw[zl], kn, nell, pn)
+                    if vec:
+                        KG[3, zl, :nell, p] = gf*gf*invgf2w[zl]*pn[:nell]
+                    else:
+                        for i in range(nell):
+                            KG[3, zl, i, p] = gf*gf*invgf2w[zl]*pn[i]
 
     # -----------------------------------------------------------------------
     # Precompute: RSD kernel and its support, one-loop kernels
@@ -5398,148 +5894,165 @@ def C_gg_tomo_limber_work(cn_all: list, lx: np.ndarray, ell_prefactor: np.ndarra
     # -----------------------------------------------------------------------
     # OpenMP: for collapse(3) schedule(dynamic, 128) over (zl, i, p) (C line 5553)
     # (C lines 5554-5621)
-    for zl in range(nbin):
-        for i in range(nell):
-            for p in range(npts_max):
-                cn = cn_all[zl]
-                if p >= cn.npts:
-                    continue  # padding node: bin zl has fewer nodes
-                a = cn.data[CN_A][p]
-                fK = cn.data[CN_FK][p]
-                ell = lx[i] + 0.5
-                k = ell/fK
-                KG[1, zl, i, p] = 0.0
-                KG[2, zl, i, p] = 1.0
-                if 1 == hod:
-                    KH[0, zl, i, p] = halo.p_gg(k, a, zl, zl)
-                    KH[1, zl, i, p] = halo.p_gm(k, a, zl)
-                if 1 == rsd:
-                    # two-radius sampling: see the W_RSD note in
-                    # C_gs_tomo_limber_work. The mask: the distance tables
-                    # cover a >= limits.a_min, i.e. chi <= chi(a_min); a node
-                    # whose second radius chi_1 reaches beyond that cannot be
-                    # converted by a_chi, so the whole node is masked to zero
-                    # instead of extrapolated.
-                    chi_0 = ell/k
-                    chi_1 = (ell + 1.0)/k
-                    if chi_1 > chi_a_min:
-                        KG[2, zl, i, p] = 0.0
-                    else:
-                        a_0 = cosmo3D.a_chi(chi_0)
-                        a_1 = cosmo3D.a_chi(chi_1)
-                        KG[1, zl, i, p] = radial_weights.W_RSD(ell, a_0, a_1, zl)
-                if 1 == nonlinear_bias:
-                    lnk = math.log(k)
-                    in_ = int(lnk >= limbias[0] and lnk <= limbias[1])
-                    lb = limbias
-                    N = structs.FPTbias.N
-                    # sigma4 subtractions: the quadratic-operator spectra tend
-                    # to constants as k -> 0 (two Wick contractions of two
-                    # P_lin factors; each s^2 leg contributes the k -> 0 limit
-                    # of the tidal kernel, S2(q, -q) = 2/3):
-                    #   P_d2d2 -> 2*sigma4
-                    #   P_d2s2 -> (2/3)*2*sigma4  = 4/3*sigma4
-                    #   P_s2s2 -> (2/3)^2*2*sigma4 = 8/9*sigma4
-                    # with sigma4 = P_d2d2(k_min)/2 (pt_cfastpt.c). Subtracting
-                    # exactly these limits renormalizes the operators so every
-                    # one-loop correlator vanishes at large scales instead of
-                    # adding a constant, shot-noise-like power.
-                    KB[0, zl, i, p] = (
-                        basics.interpol1d(structs.FPTbias.tab[0], N, lb[0], lb[1], lb[2], lnk) if in_ else 0.0)
-                    KB[1, zl, i, p] = (
-                        basics.interpol1d(structs.FPTbias.tab[1], N, lb[0], lb[1], lb[2], lnk) - 2.*s4
-                        if in_ else 0.0)
-                    KB[2, zl, i, p] = (
-                        basics.interpol1d(structs.FPTbias.tab[2], N, lb[0], lb[1], lb[2], lnk) if in_ else 0.0)
-                    KB[3, zl, i, p] = (
-                        basics.interpol1d(structs.FPTbias.tab[3], N, lb[0], lb[1], lb[2], lnk) - 4./3.*s4
-                        if in_ else 0.0)
-                    KB[4, zl, i, p] = (
-                        basics.interpol1d(structs.FPTbias.tab[4], N, lb[0], lb[1], lb[2], lnk) - 8./9.*s4
-                        if in_ else 0.0)
-                    KB[5, zl, i, p] = (
-                        basics.interpol1d(structs.FPTbias.tab[5], N, lb[0], lb[1], lb[2], lnk) if in_ else 0.0)
+    cn_stack = None
+    kernels = accel.USE_NUMBA and 0 == hod and 0 == nonlinear_bias
+    nz_args = redshift_spline.nz_lens_photoz_args() if kernels else None
+    if nz_args is not None:  # the Numba kernel of the loop below (accel.py), unless a W_RSD argument is out of range
+        cn_stack, npts_all = cosmo_nodes_stack(cn_all, nbin, npts_max)
+        kernels = _C_gg_tomo_limber_rsd_nb(nbin, nell, npts_all, cn_stack, lx, rsd, chi_a_min, KG[1], KG[2],
+                                           structs.redshift.clustering_nbin, cosmo3D.a_chi_args(), nz_args,
+                                           cosmo3D.chi_args(), cosmo3D.f_growth_args())
+    else:
+        kernels = False
+    if not kernels:
+        for zl in range(nbin):
+            for i in range(nell):
+                for p in range(npts_max):
+                    cn = cn_all[zl]
+                    if p >= cn.npts:
+                        continue  # padding node: bin zl has fewer nodes
+                    a = cn.data[CN_A][p]
+                    fK = cn.data[CN_FK][p]
+                    ell = lx[i] + 0.5
+                    k = ell/fK
+                    KG[1, zl, i, p] = 0.0
+                    KG[2, zl, i, p] = 1.0
+                    if 1 == hod:
+                        KH[0, zl, i, p] = halo.p_gg(k, a, zl, zl)
+                        KH[1, zl, i, p] = halo.p_gm(k, a, zl)
+                    if 1 == rsd:
+                        # two-radius sampling: see the W_RSD note in
+                        # C_gs_tomo_limber_work. The mask: the distance tables
+                        # cover a >= limits.a_min, i.e. chi <= chi(a_min); a node
+                        # whose second radius chi_1 reaches beyond that cannot be
+                        # converted by a_chi, so the whole node is masked to zero
+                        # instead of extrapolated.
+                        chi_0 = ell/k
+                        chi_1 = (ell + 1.0)/k
+                        if chi_1 > chi_a_min:
+                            KG[2, zl, i, p] = 0.0
+                        else:
+                            a_0 = cosmo3D.a_chi(chi_0)
+                            a_1 = cosmo3D.a_chi(chi_1)
+                            KG[1, zl, i, p] = radial_weights.W_RSD(ell, a_0, a_1, zl)
+                    if 1 == nonlinear_bias:
+                        lnk = math.log(k)
+                        in_ = int(lnk >= limbias[0] and lnk <= limbias[1])
+                        lb = limbias
+                        N = structs.FPTbias.N
+                        # sigma4 subtractions: the quadratic-operator spectra tend
+                        # to constants as k -> 0 (two Wick contractions of two
+                        # P_lin factors; each s^2 leg contributes the k -> 0 limit
+                        # of the tidal kernel, S2(q, -q) = 2/3):
+                        #   P_d2d2 -> 2*sigma4
+                        #   P_d2s2 -> (2/3)*2*sigma4  = 4/3*sigma4
+                        #   P_s2s2 -> (2/3)^2*2*sigma4 = 8/9*sigma4
+                        # with sigma4 = P_d2d2(k_min)/2 (pt_cfastpt.c). Subtracting
+                        # exactly these limits renormalizes the operators so every
+                        # one-loop correlator vanishes at large scales instead of
+                        # adding a constant, shot-noise-like power.
+                        KB[0, zl, i, p] = (
+                            basics.interpol1d(structs.FPTbias.tab[0], N, lb[0], lb[1], lb[2], lnk) if in_ else 0.0)
+                        KB[1, zl, i, p] = (
+                            basics.interpol1d(structs.FPTbias.tab[1], N, lb[0], lb[1], lb[2], lnk) - 2.*s4
+                            if in_ else 0.0)
+                        KB[2, zl, i, p] = (
+                            basics.interpol1d(structs.FPTbias.tab[2], N, lb[0], lb[1], lb[2], lnk) if in_ else 0.0)
+                        KB[3, zl, i, p] = (
+                            basics.interpol1d(structs.FPTbias.tab[3], N, lb[0], lb[1], lb[2], lnk) - 4./3.*s4
+                            if in_ else 0.0)
+                        KB[4, zl, i, p] = (
+                            basics.interpol1d(structs.FPTbias.tab[4], N, lb[0], lb[1], lb[2], lnk) - 8./9.*s4
+                            if in_ else 0.0)
+                        KB[5, zl, i, p] = (
+                            basics.interpol1d(structs.FPTbias.tab[5], N, lb[0], lb[1], lb[2], lnk) if in_ else 0.0)
 
     # -----------------------------------------------------------------------
     # Main integration loop. restrict pointers hoisted for contiguous loads.
     # -----------------------------------------------------------------------
     # OpenMP: parallel for collapse(2) schedule(static) over (zl, i) (C line 5626)
     # (C lines 5627-5711)
-    for zl in range(nbin):
-        for i in range(nell):
-            cn = cn_all[zl]
-            npts = cn.npts  # the nodes of bin zl
-            ell = lx[i] + 0.5
-            ep = ell_prefactor[i]
+    if kernels:  # the Numba kernel of the loop below (accel.py), for its last branch
+        _C_gg_tomo_limber_sum_nb(nbin, nell, npts_all, cn_stack, ell_prefactor, WB, KG,
+                                 table if table is not None else np.empty((0, 0)),
+                                 table_lin if table_lin is not None else np.empty((0, 0)),
+                                 table is not None, table_lin is not None)
+    else:
+        for zl in range(nbin):
+            for i in range(nell):
+                cn = cn_all[zl]
+                npts = cn.npts  # the nodes of bin zl
+                ell = lx[i] + 0.5
+                ep = ell_prefactor[i]
 
-            fK = cn.data[CN_FK]
-            dchida = cn.data[CN_DCHIDA]
-            wt = cn.data[CN_WT]
-            WGAL = WB[0, zl]
-            WMAG = WB[1, zl]
-            b1 = WB[2, zl]
-            bmag = WB[3, zl]
-            WRSD = KG[1, zl, i]
-            mask = KG[2, zl, i]
+                fK = cn.data[CN_FK]
+                dchida = cn.data[CN_DCHIDA]
+                wt = cn.data[CN_WT]
+                WGAL = WB[0, zl]
+                WMAG = WB[1, zl]
+                b1 = WB[2, zl]
+                bmag = WB[3, zl]
+                WRSD = KG[1, zl, i]
+                mask = KG[2, zl, i]
 
-            # o = 0: the full model into table (PK = P_delta);
-            # o = 1: the linear term into table_lin (PK = the separable P_lin;
-            #        no HOD and no one-loop bias, so always the plain sum)
-            for o in range(2):
-                out = table if (0 == o) else table_lin
-                if out is None:
-                    continue
-                PK = KG[0, zl, i] if (0 == o) else KG[3, zl, i]
+                # o = 0: the full model into table (PK = P_delta);
+                # o = 1: the linear term into table_lin (PK = the separable P_lin;
+                #        no HOD and no one-loop bias, so always the plain sum)
+                for o in range(2):
+                    out = table if (0 == o) else table_lin
+                    if out is None:
+                        continue
+                    PK = KG[0, zl, i] if (0 == o) else KG[3, zl, i]
 
-                sum = 0.0
-                if 0 == o and 1 == hod:
-                    # PHYSICAL DERIVATION & LOGIC FLOW
-                    # 1. galaxy density weight  W_d = W_gal    (no bias factor)
-                    # 2. magnification weight   W_m = W_mag ell_prefactor b_mag
-                    # 3. Limber sum over the nodes p:
-                    #    C_l^gg += [W_d^2 p_gg + 2 W_d W_m p_gm + W_m^2 P_delta]
-                    #              (dchi/da) w_p / f_K^2
-                    PGG = KH[0, zl, i]
-                    PGM = KH[1, zl, i]
-                    # OpenMP: simd reduction(+:sum) (C line 5664); summed in order here
-                    for p in range(npts):
-                        Wd = WGAL[p]
-                        Wm = WMAG[p]*ep*bmag[p]
-                        P2 = Wd*Wd*PGG[p] + 2.0*Wd*Wm*PGM[p] + Wm*Wm*PK[p]
-                        sum += (P2*dchida[p]/(fK[p]*fK[p]))*wt[p]
-                elif 0 == o and 1 == nonlinear_bias:
-                    growfac = cn.data[CN_GROWFAC]
-                    b2 = WO[0, zl]
-                    bs2 = WO[1, zl]
-                    b3 = WO[2, zl]
-                    bk = WO[3, zl]
-                    d1d2 = KB[0, zl, i]
-                    d2d2 = KB[1, zl, i]
-                    d1s2 = KB[2, zl, i]
-                    d2s2 = KB[3, zl, i]
-                    s2s2 = KB[4, zl, i]
-                    d1p3 = KB[5, zl, i]
-                    # One-loop coefficients from squaring
-                    #   delta_g = b1 d + (b2/2) d^2 + (bs2/2) s^2 + (b3/2) psi3:
-                    # operator autos get (1/2)^2 = 1/4, the b2-bs2 cross gets
-                    # 2*(1/2)*(1/2) = 1/2, operator-b1 crosses get 2*(1/2) = 1.
-                    # OpenMP: simd reduction(+:sum) (C line 5688); summed in order here
-                    for p in range(npts):
-                        W = WGAL[p]*b1[p] + WMAG[p]*ep*bmag[p] + WRSD[p]
-                        k = ell/fK[p]
-                        g4 = growfac[p]*growfac[p]*growfac[p]*growfac[p]
-                        oneloop = ((WGAL[p]*WGAL[p]) *
-                                   (g4*(b1[p]*b2[p]*d1d2[p] + 0.25*b2[p]*b2[p]*d2d2[p] +
-                                        b1[p]*bs2[p]*d1s2[p] + 0.5*b2[p]*bs2[p]*d2s2[p] +
-                                        0.25*bs2[p]*bs2[p]*s2s2[p] + b1[p]*b3[p]*d1p3[p]) +
-                                    (2*b1[p]*bk[p]*k*k*PK[p])))
-                        sum += mask[p]*((W*W*PK[p] + oneloop)*dchida[p]/(fK[p]*fK[p]))*wt[p]
-                else:
-                    # OpenMP: simd reduction(+:sum) (C line 5702); summed in order here
-                    for p in range(npts):
-                        W = WGAL[p]*b1[p] + WMAG[p]*ep*bmag[p] + WRSD[p]
-                        sum += mask[p]*((W*W*PK[p])*dchida[p]/(fK[p]*fK[p]))*wt[p]
-                out[zl, i] = sum
+                    sum = 0.0
+                    if 0 == o and 1 == hod:
+                        # PHYSICAL DERIVATION & LOGIC FLOW
+                        # 1. galaxy density weight  W_d = W_gal    (no bias factor)
+                        # 2. magnification weight   W_m = W_mag ell_prefactor b_mag
+                        # 3. Limber sum over the nodes p:
+                        #    C_l^gg += [W_d^2 p_gg + 2 W_d W_m p_gm + W_m^2 P_delta]
+                        #              (dchi/da) w_p / f_K^2
+                        PGG = KH[0, zl, i]
+                        PGM = KH[1, zl, i]
+                        # OpenMP: simd reduction(+:sum) (C line 5664); summed in order here
+                        for p in range(npts):
+                            Wd = WGAL[p]
+                            Wm = WMAG[p]*ep*bmag[p]
+                            P2 = Wd*Wd*PGG[p] + 2.0*Wd*Wm*PGM[p] + Wm*Wm*PK[p]
+                            sum += (P2*dchida[p]/(fK[p]*fK[p]))*wt[p]
+                    elif 0 == o and 1 == nonlinear_bias:
+                        growfac = cn.data[CN_GROWFAC]
+                        b2 = WO[0, zl]
+                        bs2 = WO[1, zl]
+                        b3 = WO[2, zl]
+                        bk = WO[3, zl]
+                        d1d2 = KB[0, zl, i]
+                        d2d2 = KB[1, zl, i]
+                        d1s2 = KB[2, zl, i]
+                        d2s2 = KB[3, zl, i]
+                        s2s2 = KB[4, zl, i]
+                        d1p3 = KB[5, zl, i]
+                        # One-loop coefficients from squaring
+                        #   delta_g = b1 d + (b2/2) d^2 + (bs2/2) s^2 + (b3/2) psi3:
+                        # operator autos get (1/2)^2 = 1/4, the b2-bs2 cross gets
+                        # 2*(1/2)*(1/2) = 1/2, operator-b1 crosses get 2*(1/2) = 1.
+                        # OpenMP: simd reduction(+:sum) (C line 5688); summed in order here
+                        for p in range(npts):
+                            W = WGAL[p]*b1[p] + WMAG[p]*ep*bmag[p] + WRSD[p]
+                            k = ell/fK[p]
+                            g4 = growfac[p]*growfac[p]*growfac[p]*growfac[p]
+                            oneloop = ((WGAL[p]*WGAL[p]) *
+                                       (g4*(b1[p]*b2[p]*d1d2[p] + 0.25*b2[p]*b2[p]*d2d2[p] +
+                                            b1[p]*bs2[p]*d1s2[p] + 0.5*b2[p]*bs2[p]*d2s2[p] +
+                                            0.25*bs2[p]*bs2[p]*s2s2[p] + b1[p]*b3[p]*d1p3[p]) +
+                                        (2*b1[p]*bk[p]*k*k*PK[p])))
+                            sum += mask[p]*((W*W*PK[p] + oneloop)*dchida[p]/(fK[p]*fK[p]))*wt[p]
+                    else:
+                        # OpenMP: simd reduction(+:sum) (C line 5702); summed in order here
+                        for p in range(npts):
+                            W = WGAL[p]*b1[p] + WMAG[p]*ep*bmag[p] + WRSD[p]
+                            sum += mask[p]*((W*W*PK[p])*dchida[p]/(fK[p]*fK[p]))*wt[p]
+                    out[zl, i] = sum
 
     # free(WB), free(KG), free(KPN), free(WO), free(KB), free(KH): nothing in Python (C lines 5712-5717)
     WB = None; KG = None; KPN = None
@@ -5547,6 +6060,247 @@ def C_gg_tomo_limber_work(cn_all: list, lx: np.ndarray, ell_prefactor: np.ndarra
     if KB is not None: KB = None
     if KH is not None:
         KH = None
+
+
+def cosmo_nodes_stack(cn_all: list, nbin: int, npts_max: int) -> tuple:
+    """Not in the C: the nodes of nbin bins as one array [nbin][CN_NPARAMS][npts_max] (zero past each bin's npts)
+    and the counts [nbin], for the Numba kernels of the Limber functions."""
+    stack = np.zeros((nbin, CN_NPARAMS, npts_max))
+    npts = np.zeros(nbin, dtype=np.int64)
+    for b in range(nbin):
+        npts[b] = cn_all[b].npts
+        stack[b, :, :npts[b]] = cn_all[b].data[:CN_NPARAMS, :npts[b]]
+    return stack, npts
+
+
+@accel.njit
+def _limber_lens_weights_nb(nbin, npts, cn, WB, Omega_m, nz_args, gl_args, b_args):
+    """Numba kernel of the Limber functions' loop over the lens nodes (C_gs_tomo_limber_work, C_gg_tomo_limber_work):
+    WB[0..3][zl][p] = W_gal, W_mag, gb1, gbmag at each node, through their twins, in the plain loops' operations.
+
+    Parameters: nbin; npts [nbin], cn [nbin][CN_NPARAMS][npts_max]: the nodes (cosmo_nodes_stack); WB
+        [>=4][nbin][>=npts_max], written; Omega_m; nz_args, gl_args, b_args: the twins' arguments
+        (redshift_spline.nz_lens_photoz_args, g_lens_args, bias.bias_args).
+    Returns: True, or False (nothing written) when a scale factor is outside (0, 1), W_gal's and W_mag's fatal error
+        (the caller then runs the plain loop, which reports it).
+    """
+    for zl in range(nbin):
+        for p in range(npts[zl]):
+            a = cn[zl, CN_A, p]
+            if not (a > 0) or not (a < 1):
+                return False
+    for zl in range(nbin):
+        for p in range(npts[zl]):
+            a = cn[zl, CN_A, p]
+            z = 1.0/a - 1.0
+            WB[0, zl, p] = radial_weights._W_gal_nb(a, zl, cn[zl, CN_HOVERH0, p], nz_args)
+            WB[1, zl, p] = radial_weights._W_mag_nb(a, cn[zl, CN_FK, p], zl, Omega_m, gl_args)
+            WB[2, zl, p] = bias._gb1_nb(z, zl, b_args)
+            WB[3, zl, p] = bias._gbmag_nb(z, zl, b_args)
+    return True
+
+
+@accel.njit
+def _limber_source_weights_nb(npts, a_, fK_, hoh0_, gf_, nsrc, WC, Omega_m, nz_args, gt_args, ia_args):
+    """Numba kernel of the Limber functions' loop over one node set and the source bins (C_ss_tomo_limber_work;
+    C_gs_tomo_limber_work per lens bin): WC[0..4][b][p] = W_kappa, W_source, IA_A1_Z1, IA_A2_Z1, IA_BTA_Z1, through
+    their twins, in the plain loops' operations.
+
+    Parameters: npts; a_, fK_, hoh0_, gf_ [>=npts]: the nodes' CN_A, CN_FK, CN_HOVERH0, CN_GROWFAC rows; nsrc, the
+        source bins; WC [>=5][nsrc][>=npts], written; Omega_m; nz_args, gt_args, ia_args: the twins' arguments
+        (redshift_spline.nz_source_photoz_args, g_tomo_args, IA.IA_args).
+    Returns: True, or False (nothing written) when a scale factor is outside (0, 1), the plain functions' fatal error.
+    """
+    for p in range(npts):
+        a = a_[p]
+        if not (a > 0) or not (a < 1):
+            return False
+    for p in range(npts):
+        a = a_[p]
+        fK = fK_[p]
+        hoh0 = hoh0_[p]
+        gf = gf_[p]
+        for b in range(nsrc):
+            WC[0, b, p] = radial_weights._W_kappa_nb(a, fK, b, Omega_m, gt_args)
+            WC[1, b, p] = radial_weights._W_source_nb(a, b, hoh0, nz_args)
+            WC[2, b, p] = IA._IA_A1_Z1_nb(a, gf, b, ia_args)
+            WC[3, b, p] = IA._IA_A2_Z1_nb(a, gf, b, ia_args)
+            WC[4, b, p] = IA._IA_BTA_Z1_nb(a, gf, b, ia_args)
+    return True
+
+
+@accel.njit
+def _limber_p_nodes_nb(nbin, npts, cn, lx, nell, pivot, apiv, invgf2, args, out):
+    """Numba kernel of the Limber functions' loops over the nodes that read P(k, a) at the node's Limber wavenumbers
+    k = (l + 1/2)/f_K (C_gg_tomo_limber_work, C_gs_tomo_limber_work, C_ss_tomo_limber_work): out[zl][i][p] =
+    P((lx[i] + 0.5)/f_K, a) with a the node's scale factor, or, with pivot, gf^2 invgf2[zl] P(k, apiv[zl]) (the
+    separable linear term), through the twins of p_lin_at_a and p_nonlin_at_a, in the plain loops' operations.
+
+    Parameters: nbin; npts, cn: the nodes (cosmo_nodes_stack); lx [nell]; pivot (bool); apiv, invgf2 [nbin] (read
+        with pivot); args: cosmo3D.p_at_a_args; out [nbin][>=nell][>=npts_max], written.
+    Returns: nothing.
+    """
+    for zl in range(nbin):
+        for p in range(npts[zl]):
+            fK = cn[zl, CN_FK, p]
+            if pivot:
+                j, dy = cosmo3D._p_zcell_nb(apiv[zl], args)
+                gf = cn[zl, CN_GROWFAC, p]
+                f = gf*gf*invgf2[zl]
+                for i in range(nell):
+                    out[zl, i, p] = f*cosmo3D._p_read_nb((lx[i] + 0.5)/fK, j, dy, args)
+            else:
+                j, dy = cosmo3D._p_zcell_nb(cn[zl, CN_A, p], args)
+                for i in range(nell):
+                    out[zl, i, p] = cosmo3D._p_read_nb((lx[i] + 0.5)/fK, j, dy, args)
+
+
+def limber_p_nodes_numba(cn_stack: np.ndarray, npts_all: np.ndarray, nbin: int, lx: np.ndarray, nell: int,
+                         linear: bool, pivot: bool, apiv: np.ndarray, invgf2: np.ndarray, out: np.ndarray) -> bool:
+    """Not in the C: out through _limber_p_nodes_nb, P = p_lin (linear) or Pdelta (its run-mode dispatch), or False
+    (nothing written) when p_nonlin_at_a has the baryonic ratio on (no twin); the caller then runs its plain loop."""
+    args = cosmo3D.p_at_a_args(linear or cosmo3D.pdelta_dispatch() == 3)
+    if args is None:
+        return False
+    _limber_p_nodes_nb(nbin, npts_all, cn_stack, lx, nell, pivot, apiv, invgf2, args, out)
+    return True
+
+
+@accel.njit
+def _limber_coarse_to_dense_nb(nrow, ncoarse, nell, hc, inv_hc, qidx, qdel, tabc, cspl, table):
+    """Numba kernel of C_ss_tomo_limber's and C_gs_tomo_limber's loops that read their coarse tables onto the dense
+    grid: per row, the natural spline's coefficients (basics._spline_coeffs_uniform_nb, spline_coeffs_uniform's
+    twin), then the cubic at every dense node, in the plain loops' operations.
+
+    Parameters: nrow, ncoarse, nell; hc, inv_hc: the coarse spacing in ln l and its inverse; qidx, qdel [nell]: each
+        dense node's coarse cell and offset; tabc [nrow][ncoarse]; cspl [nrow][ncoarse], written; table
+        [nrow][>=nell], written.
+    Returns: nothing.
+    """
+    scratch = np.empty(ncoarse)
+    for nz in range(nrow):
+        basics._spline_coeffs_uniform_nb(tabc[nz], ncoarse, hc, cspl[nz], scratch)
+    for nz in range(nrow):
+        for i in range(nell):
+            j = qidx[i]
+            b = ((tabc[nz, j+1] - tabc[nz, j])*inv_hc
+                 - hc*(cspl[nz, j+1] + 2.0*cspl[nz, j])/3.0)
+            d = (cspl[nz, j+1] - cspl[nz, j])/(3.0*hc)
+            table[nz, i] = tabc[nz, j] + qdel[i]*(b + qdel[i]*(cspl[nz, j] + qdel[i]*d))
+
+
+def limber_lens_weights_numba(cn_stack: np.ndarray, npts_all: np.ndarray, nbin: int, WB: np.ndarray) -> bool:
+    """Not in the C: WB[0..3] of the Limber lens nodes through _limber_lens_weights_nb, or False (nothing written)
+    when the twins do not cover the models (the Akima n(z), a bias model other than b1 per bin or as a power law) or a
+    scale factor is out of range; the caller then runs its plain loop."""
+    nz_args = redshift_spline.nz_lens_photoz_args()
+    b_args = bias.bias_args()
+    if nz_args is None or b_args is None:
+        return False
+    return _limber_lens_weights_nb(nbin, npts_all, cn_stack, WB, float(structs.cosmology.Omega_m), nz_args,
+                                   redshift_spline.g_lens_args(), b_args)
+
+
+def limber_source_args() -> tuple | None:
+    """Not in the C: the twins' arguments of _limber_source_weights_nb (Omega_m, nz_args, gt_args, ia_args), or None
+    when they do not cover the models (the Akima n(z), the IA_NLA_LF amplitude)."""
+    nz_args = redshift_spline.nz_source_photoz_args()
+    ia_args = IA.IA_args()
+    if nz_args is None or ia_args is None:
+        return None
+    return (float(structs.cosmology.Omega_m), nz_args, redshift_spline.g_tomo_args(), ia_args)
+
+
+@accel.njit
+def _C_gg_tomo_limber_rsd_nb(nbin, nell, npts, cn, lx, rsd, chi_a_min, WRSD, mask, nlens, a_args, nz_args,
+                             chi_args, g_args):
+    """Numba kernel of C_gg_tomo_limber_work's loop over (zl, i, p) without HOD and one-loop bias: the RSD kernel
+    (a_chi and W_RSD through their twins) and its mask, in the plain loop's operations; the values at the first point
+    are reused across multipoles when chi_0 repeats exactly (see below).
+
+    Parameters: nbin, nell; npts [nbin] and cn [nbin][CN_NPARAMS][npts_max]: the nodes (cosmo_nodes_stack); lx
+        [nell]; rsd (0 or 1); chi_a_min; WRSD, mask: KG[1], KG[2] [nbin][nell][>=npts_max], written; nlens,
+        redshift.clustering_nbin (W_RSD's bin check); a_args, nz_args, chi_args, g_args: the twins' arguments
+        (cosmo3D.a_chi_args, redshift_spline.nz_lens_photoz_args, cosmo3D.chi_args, cosmo3D.f_growth_args).
+    Returns: True, or False when a scale factor or the bin is outside W_RSD's range (its fatal error; the caller then
+        runs the plain loop, which reports it).
+    """
+    if rsd == 1 and nbin > nlens:
+        return False
+    # The first point's values (a_0 and W_RSD's n, H/H0, f there) depend on chi_0 = ell/(ell/f_K) alone, which takes
+    # a few values per node (f_K or a rounding step from it): kept per node in three slots (below, at, above f_K),
+    # each reused only when chi_0 is the same double, so that every value is the one the plain loop computes.
+    npts_max = 0
+    for zl in range(nbin):
+        npts_max = max(npts_max, npts[zl])
+    m_chi = np.zeros((npts_max, 3))
+    m_val = np.zeros((npts_max, 3, 4))  # a_0, n0, h0, f0
+    m_ok = np.zeros((npts_max, 3), dtype=np.bool_)
+    for zl in range(nbin):
+        m_ok[:, :] = False
+        for i in range(nell):
+            for p in range(npts[zl]):
+                fK = cn[zl, CN_FK, p]
+                ell = lx[i] + 0.5
+                k = ell/fK
+                WRSD[zl, i, p] = 0.0
+                mask[zl, i, p] = 1.0
+                if rsd == 1:
+                    chi_0 = ell/k
+                    chi_1 = (ell + 1.0)/k
+                    if chi_1 > chi_a_min:
+                        mask[zl, i, p] = 0.0
+                    else:
+                        slot = 1 if chi_0 == fK else (0 if chi_0 < fK else 2)
+                        if m_ok[p, slot] and m_chi[p, slot] == chi_0:
+                            a_0 = m_val[p, slot, 0]
+                            n0 = m_val[p, slot, 1]
+                            h0 = m_val[p, slot, 2]
+                            f0 = m_val[p, slot, 3]
+                        else:
+                            a_0 = cosmo3D._a_chi_nb(chi_0, a_args)
+                            if not (a_0 > 0) or not (a_0 < 1):
+                                return False
+                            n0, h0, f0 = radial_weights._W_RSD_point_nb(a_0, zl, nz_args, chi_args, g_args)
+                            m_chi[p, slot] = chi_0
+                            m_val[p, slot, 0] = a_0
+                            m_val[p, slot, 1] = n0
+                            m_val[p, slot, 2] = h0
+                            m_val[p, slot, 3] = f0
+                            m_ok[p, slot] = True
+                        a_1 = cosmo3D._a_chi_nb(chi_1, a_args)
+                        if not (a_1 > 0) or not (a_1 < 1):
+                            return False
+                        n1, h1, f1 = radial_weights._W_RSD_point_nb(a_1, zl, nz_args, chi_args, g_args)
+                        WRSD[zl, i, p] = radial_weights._W_RSD_combine_nb(ell, n0, h0, f0, n1, h1, f1)
+    return True
+
+
+@accel.njit
+def _C_gg_tomo_limber_sum_nb(nbin, nell, npts, cn, ell_prefactor, WB, KG, table, table_lin, do_table, do_lin):
+    """Numba kernel of C_gg_tomo_limber_work's main loop, its last branch (no HOD, no one-loop bias): the Limber
+    sums over the nodes, in increasing p, as the plain loop adds them.
+
+    Parameters: nbin, nell; npts, cn: the nodes (cosmo_nodes_stack); ell_prefactor [nell]; WB [4][nbin][>=npts_max];
+        KG [3 or 4][nbin][nell][>=npts_max]; table, table_lin [nbin][nell], written when do_table, do_lin.
+    Returns: nothing.
+    """
+    for zl in range(nbin):
+        for i in range(nell):
+            ep = ell_prefactor[i]
+            for o in range(2):
+                if (o == 0 and not do_table) or (o == 1 and not do_lin):
+                    continue
+                kg = 0 if o == 0 else 3
+                sum = 0.0
+                for p in range(npts[zl]):
+                    W = WB[0, zl, p]*WB[2, zl, p] + WB[1, zl, p]*ep*WB[3, zl, p] + KG[1, zl, i, p]
+                    fK = cn[zl, CN_FK, p]
+                    sum += KG[2, zl, i, p]*((W*W*KG[kg, zl, i, p])*cn[zl, CN_DCHIDA, p]/(fK*fK))*cn[zl, CN_WT, p]
+                if o == 0:
+                    table[zl, i] = sum
+                else:
+                    table_lin[zl, i] = sum
 
 
 # ---------------------------------------------------------------------------
@@ -5597,7 +6351,7 @@ def C_gg_tomo_limber_nl_lin_nointerp_ells(ells: np.ndarray, nell: int, NSIZE: in
     # The Gauss-Legendre table, rebuilt on Ntable.random (C lines 5767-5780).
     if _C_gg_tomo_limber_nl_lin_nointerp_ells_w is None or basics.fdiff2(cache[0], structs.Ntable.random):
         hdi = abs(structs.Ntable.high_def_integration)
-        szint = (128 if 0 == hdi else
+        szint = (60 + 50*structs.Ntable.high_def_integration if settings.is_dc1() else 128 if 0 == hdi else
                  256 if 1 == hdi else
                  512 if 2 == hdi else
                  1024 if hdi <= 4 else
@@ -8392,10 +9146,13 @@ def cfftlog_ells_p2(x: np.ndarray, Nx: int, cfg: list, LMAX: int, y: np.ndarray,
     # per multipole.
     # (C lines 8554-8566)
     # OpenMP: parallel for collapse(2) schedule(static) over (i, q) (C line 8559)
-    for i in range(SIZE1):
-        for q in range(Nx):  # q < Nx
-            for k in range(ks, kmax):
-                y[i, k, q] = (k + 1.) / x[Nx - 1 - q]
+    if accel.USE_NUMBA:  # the Numba kernel of the loop below (accel.py)
+        _cfftlog_ells_p2_y_nb(SIZE1, Nx, ks, kmax, x, y)
+    else:
+        for i in range(SIZE1):
+            for q in range(Nx):  # q < Nx
+                for k in range(ks, kmax):
+                    y[i, k, q] = (k + 1.) / x[Nx - 1 - q]
 
     # ---------------------------------------------------------------------------
     # Gamma function recurrence Gamma(a+1) = a*Gamma(a)
@@ -8407,143 +9164,150 @@ def cfftlog_ells_p2(x: np.ndarray, Nx: int, cfg: list, LMAX: int, y: np.ndarray,
     #   So:
     #     gl[k+2] / gl[k] = ((k+z)/2) / ((3+k-z)/2) = (k+z) / (k+3-z)
     # (C lines 8568-8765)
-    for j in range(SIZE2):
-        nu = cfg[j].nu
-        if cfg[j].derivative == 0:
-            # Case 0: the kernel of j_l (C lines 8581-8646).
-            ks2 = (ks + 2) if (ks + 2 < ke) else ke
+    nq = np.array([int(N[j, 2])//2 + 1 for j in range(SIZE2)], dtype=np.int64)
+    deriv = np.array([cfg[j].derivative for j in range(SIZE2)], dtype=np.int64)
+    nus = np.array([cfg[j].nu for j in range(SIZE2)])
+    if (accel.USE_NUMBA and np.all((deriv >= 0) & (deriv <= 2))
+            and _cfftlog_ells_p2_gl_nb(SIZE2, ks, ke, nq, deriv, nus, eta_m, pfac, clogpi, ln2pio2, ln2, gl)):
+        pass  # gl filled by the Numba kernel of the loop below (accel.py); a non-finite argument leaves it to the loop
+    else:
+        for j in range(SIZE2):
+            nu = cfg[j].nu
+            if cfg[j].derivative == 0:
+                # Case 0: the kernel of j_l (C lines 8581-8646).
+                ks2 = (ks + 2) if (ks + 2 < ke) else ke
 
-            # OpenMP: parallel for collapse(2) schedule(static) over (k, q) (C line 8585)
-            for k in range(ks, ks2):
+                # OpenMP: parallel for collapse(2) schedule(static) over (k, q) (C line 8585)
+                for k in range(ks, ks2):
+                    for q in range(0, int(N[j, 2])//2+1):
+                        z = nu + 1j*eta_m[j, q]
+                        # part1 = lnGamma((k+z)/2)
+                        a = 0.5*(k + z)
+                        # Re(a) < 1/2: reflection Gamma(a)*Gamma(1-a) =
+                        # pi/sin(pi a) in log form,
+                        #   lnGamma(a) = ln(pi) - ln(sin(pi a)) - lnGamma(1-a),
+                        # with lnGamma(1-a) from the direct Lanczos expression
+                        # below at argument 1-a (so (a-1) -> -a, t = -a + 7.5).
+                        if a.real < 0.5:
+                            tmp = complex(pfac[0])
+                            for w in range(1, 9): tmp += pfac[w] / ((-a) + w)
+                            t = (-a) + 7.5
+                            part1 = clogpi - cmath.log(cmath.sin(math.pi*a)) - \
+                                (ln2pio2 + ((-a) + 0.5)*cmath.log(t) - t + cmath.log(tmp))
+                        # Re(a) >= 1/2: direct Lanczos,
+                        #   lnGamma(a) = ln sqrt(2 pi) + (a-1/2)*ln(t) - t
+                        #                + ln(series), t = (a-1) + 7.5
+                        # (the coefficient set is documented at pfac above; the
+                        # same two branches repeat for every part1/part2 pair in
+                        # the cases below).
+                        else:
+                            tmp = complex(pfac[0])
+                            for w in range(1, 9): tmp += pfac[w] / ((a-1) + w)
+                            t = (a-1) + 7.5
+                            part1 = ln2pio2 + ((a-1) + 0.5)*cmath.log(t) - t + cmath.log(tmp)
+                        # part2 = lnGamma((3+k-z)/2), same branches
+                        a = 0.5*(3 + k - z)
+                        if a.real < 0.5:
+                            tmp = complex(pfac[0])
+                            for w in range(1, 9): tmp += pfac[w] / ((-a) + w)
+                            t = (-a) + 7.5
+                            part2 = clogpi - cmath.log(cmath.sin(math.pi*a)) - \
+                                (ln2pio2 + ((-a) + 0.5)*cmath.log(t) - t + cmath.log(tmp))
+                        else:
+                            tmp = complex(pfac[0])
+                            for w in range(1, 9): tmp += pfac[w] / ((a-1) + w)
+                            t = (a-1) + 7.5
+                            part2 = ln2pio2 + ((a-1) + 0.5)*cmath.log(t) - t + cmath.log(tmp)
+                        gl[j, k-ks, q] = cmath.exp(z*ln2 + part1 - part2)
+                # OpenMP: parallel for schedule(static) over q (C line 8638)
                 for q in range(0, int(N[j, 2])//2+1):
                     z = nu + 1j*eta_m[j, q]
-                    # part1 = lnGamma((k+z)/2)
-                    a = 0.5*(k + z)
-                    # Re(a) < 1/2: reflection Gamma(a)*Gamma(1-a) =
-                    # pi/sin(pi a) in log form,
-                    #   lnGamma(a) = ln(pi) - ln(sin(pi a)) - lnGamma(1-a),
-                    # with lnGamma(1-a) from the direct Lanczos expression
-                    # below at argument 1-a (so (a-1) -> -a, t = -a + 7.5).
-                    if a.real < 0.5:
-                        tmp = complex(pfac[0])
-                        for w in range(1, 9): tmp += pfac[w] / ((-a) + w)
-                        t = (-a) + 7.5
-                        part1 = clogpi - cmath.log(cmath.sin(math.pi*a)) - \
-                            (ln2pio2 + ((-a) + 0.5)*cmath.log(t) - t + cmath.log(tmp))
-                    # Re(a) >= 1/2: direct Lanczos,
-                    #   lnGamma(a) = ln sqrt(2 pi) + (a-1/2)*ln(t) - t
-                    #                + ln(series), t = (a-1) + 7.5
-                    # (the coefficient set is documented at pfac above; the
-                    # same two branches repeat for every part1/part2 pair in
-                    # the cases below).
-                    else:
-                        tmp = complex(pfac[0])
-                        for w in range(1, 9): tmp += pfac[w] / ((a-1) + w)
-                        t = (a-1) + 7.5
-                        part1 = ln2pio2 + ((a-1) + 0.5)*cmath.log(t) - t + cmath.log(tmp)
-                    # part2 = lnGamma((3+k-z)/2), same branches
-                    a = 0.5*(3 + k - z)
-                    if a.real < 0.5:
-                        tmp = complex(pfac[0])
-                        for w in range(1, 9): tmp += pfac[w] / ((-a) + w)
-                        t = (-a) + 7.5
-                        part2 = clogpi - cmath.log(cmath.sin(math.pi*a)) - \
-                            (ln2pio2 + ((-a) + 0.5)*cmath.log(t) - t + cmath.log(tmp))
-                    else:
-                        tmp = complex(pfac[0])
-                        for w in range(1, 9): tmp += pfac[w] / ((a-1) + w)
-                        t = (a-1) + 7.5
-                        part2 = ln2pio2 + ((a-1) + 0.5)*cmath.log(t) - t + cmath.log(tmp)
-                    gl[j, k-ks, q] = cmath.exp(z*ln2 + part1 - part2)
-            # OpenMP: parallel for schedule(static) over q (C line 8638)
-            for q in range(0, int(N[j, 2])//2+1):
-                z = nu + 1j*eta_m[j, q]
-                for k in range(ks+2, ke):
-                    gl[j, k-ks, q] = gl[j, k-ks-2, q] * (k-2+z) / (k + 1 - z)
-        elif cfg[j].derivative == 1:
-            # Case 1: the kernel of j_l' (C lines 8647-8702).
-            ks2 = (ks + 2) if (ks + 2 < ke) else ke
-            # OpenMP: parallel for collapse(2) schedule(static) over (k, q) (C line 8650)
-            for k in range(ks, ks2):
+                    for k in range(ks+2, ke):
+                        gl[j, k-ks, q] = gl[j, k-ks-2, q] * (k-2+z) / (k + 1 - z)
+            elif cfg[j].derivative == 1:
+                # Case 1: the kernel of j_l' (C lines 8647-8702).
+                ks2 = (ks + 2) if (ks + 2 < ke) else ke
+                # OpenMP: parallel for collapse(2) schedule(static) over (k, q) (C line 8650)
+                for k in range(ks, ks2):
+                    for q in range(0, int(N[j, 2])//2+1):
+                        z = nu + 1j*eta_m[j, q]
+                        a = 0.5*(k + z - 1.)
+                        if a.real < 0.5:
+                            tmp = complex(pfac[0])
+                            for w in range(1, 9): tmp += pfac[w] / ((-a) + w)
+                            t = (-a) + 7.5
+                            part1 = clogpi - cmath.log(cmath.sin(math.pi*a)) - \
+                                (ln2pio2 + ((-a) + 0.5)*cmath.log(t) - t + cmath.log(tmp))
+                        else:
+                            tmp = complex(pfac[0])
+                            for w in range(1, 9): tmp += pfac[w] / ((a-1) + w)
+                            t = (a-1) + 7.5
+                            part1 = ln2pio2 + ((a-1) + 0.5)*cmath.log(t) - t + cmath.log(tmp)
+                        a = 0.5*(4 + k - z)
+                        if a.real < 0.5:
+                            tmp = complex(pfac[0])
+                            for w in range(1, 9): tmp += pfac[w] / ((-a) + w)
+                            t = (-a) + 7.5
+                            part2 = clogpi - cmath.log(cmath.sin(math.pi*a)) - \
+                                (ln2pio2 + ((-a) + 0.5)*cmath.log(t) - t + cmath.log(tmp))
+                        else:
+                            tmp = complex(pfac[0])
+                            for w in range(1, 9): tmp += pfac[w] / ((a-1) + w)
+                            t = (a-1) + 7.5
+                            part2 = ln2pio2 + ((a-1) + 0.5)*cmath.log(t) - t + cmath.log(tmp)
+                        gl[j, k-ks, q] = -(z-1)*cmath.exp((z-1)*ln2 + part1 - part2)
+                # the case-0 kernel with z -> z-1, so the same
+                # Gamma(a+1) = a*Gamma(a) step gives
+                # gl[k]/gl[k-2] = (k-3+z)/(k+2-z)
+                # OpenMP: parallel for schedule(static) over q (C line 8694)
                 for q in range(0, int(N[j, 2])//2+1):
-                    z = nu + 1j*eta_m[j, q]
-                    a = 0.5*(k + z - 1.)
-                    if a.real < 0.5:
-                        tmp = complex(pfac[0])
-                        for w in range(1, 9): tmp += pfac[w] / ((-a) + w)
-                        t = (-a) + 7.5
-                        part1 = clogpi - cmath.log(cmath.sin(math.pi*a)) - \
-                            (ln2pio2 + ((-a) + 0.5)*cmath.log(t) - t + cmath.log(tmp))
-                    else:
-                        tmp = complex(pfac[0])
-                        for w in range(1, 9): tmp += pfac[w] / ((a-1) + w)
-                        t = (a-1) + 7.5
-                        part1 = ln2pio2 + ((a-1) + 0.5)*cmath.log(t) - t + cmath.log(tmp)
-                    a = 0.5*(4 + k - z)
-                    if a.real < 0.5:
-                        tmp = complex(pfac[0])
-                        for w in range(1, 9): tmp += pfac[w] / ((-a) + w)
-                        t = (-a) + 7.5
-                        part2 = clogpi - cmath.log(cmath.sin(math.pi*a)) - \
-                            (ln2pio2 + ((-a) + 0.5)*cmath.log(t) - t + cmath.log(tmp))
-                    else:
-                        tmp = complex(pfac[0])
-                        for w in range(1, 9): tmp += pfac[w] / ((a-1) + w)
-                        t = (a-1) + 7.5
-                        part2 = ln2pio2 + ((a-1) + 0.5)*cmath.log(t) - t + cmath.log(tmp)
-                    gl[j, k-ks, q] = -(z-1)*cmath.exp((z-1)*ln2 + part1 - part2)
-            # the case-0 kernel with z -> z-1, so the same
-            # Gamma(a+1) = a*Gamma(a) step gives
-            # gl[k]/gl[k-2] = (k-3+z)/(k+2-z)
-            # OpenMP: parallel for schedule(static) over q (C line 8694)
-            for q in range(0, int(N[j, 2])//2+1):
-                for k in range(ks + 2, ke):
-                    z = nu + 1j*eta_m[j, q]
-                    gl[j, k-ks, q] = gl[j, k-ks-2, q] * (k - 3 + z) / (k + 2 - z)
-        elif cfg[j].derivative == 2:
-            # Case 2: the kernel of j_l'' (C lines 8703-8758).
-            ks2 = (ks + 2) if (ks + 2 < ke) else ke
-            # OpenMP: parallel for collapse(2) schedule(static) over (k, q) (C line 8706)
-            for k in range(ks, ks2):
+                    for k in range(ks + 2, ke):
+                        z = nu + 1j*eta_m[j, q]
+                        gl[j, k-ks, q] = gl[j, k-ks-2, q] * (k - 3 + z) / (k + 2 - z)
+            elif cfg[j].derivative == 2:
+                # Case 2: the kernel of j_l'' (C lines 8703-8758).
+                ks2 = (ks + 2) if (ks + 2 < ke) else ke
+                # OpenMP: parallel for collapse(2) schedule(static) over (k, q) (C line 8706)
+                for k in range(ks, ks2):
+                    for q in range(0, int(N[j, 2])//2+1):
+                        z = nu + 1j*eta_m[j, q]
+                        a = 0.5*(k + z - 2)
+                        if a.real < 0.5:
+                            tmp = complex(pfac[0])
+                            for w in range(1, 9): tmp += pfac[w] / ((-a) + w)
+                            t = (-a) + 7.5
+                            part1 = clogpi - cmath.log(cmath.sin(math.pi*a)) - \
+                                (ln2pio2 + ((-a) + 0.5)*cmath.log(t) - t + cmath.log(tmp))
+                        else:
+                            tmp = complex(pfac[0])
+                            for w in range(1, 9): tmp += pfac[w] / ((a-1) + w)
+                            t = (a-1) + 7.5
+                            part1 = ln2pio2 + ((a-1) + 0.5)*cmath.log(t) - t + cmath.log(tmp)
+                        a = 0.5*(5 + k - z)
+                        if a.real < 0.5:
+                            tmp = complex(pfac[0])
+                            for w in range(1, 9): tmp += pfac[w] / ((-a) + w)
+                            t = (-a) + 7.5
+                            part2 = clogpi - cmath.log(cmath.sin(math.pi*a)) - \
+                                (ln2pio2 + ((-a) + 0.5)*cmath.log(t) - t + cmath.log(tmp))
+                        else:
+                            tmp = complex(pfac[0])
+                            for w in range(1, 9): tmp += pfac[w] / ((a-1) + w)
+                            t = (a-1) + 7.5
+                            part2 = ln2pio2 + ((a-1) + 0.5)*cmath.log(t) - t + cmath.log(tmp)
+                        gl[j, k-ks, q] = (z-1)*(z-2)*cmath.exp((z-2)*ln2+part1-part2)
+                # the case-0 kernel with z -> z-2, so the same
+                # Gamma(a+1) = a*Gamma(a) step gives
+                # gl[k]/gl[k-2] = (k-4+z)/(k+3-z)
+                # OpenMP: parallel for schedule(static) over q (C line 8750)
                 for q in range(0, int(N[j, 2])//2+1):
-                    z = nu + 1j*eta_m[j, q]
-                    a = 0.5*(k + z - 2)
-                    if a.real < 0.5:
-                        tmp = complex(pfac[0])
-                        for w in range(1, 9): tmp += pfac[w] / ((-a) + w)
-                        t = (-a) + 7.5
-                        part1 = clogpi - cmath.log(cmath.sin(math.pi*a)) - \
-                            (ln2pio2 + ((-a) + 0.5)*cmath.log(t) - t + cmath.log(tmp))
-                    else:
-                        tmp = complex(pfac[0])
-                        for w in range(1, 9): tmp += pfac[w] / ((a-1) + w)
-                        t = (a-1) + 7.5
-                        part1 = ln2pio2 + ((a-1) + 0.5)*cmath.log(t) - t + cmath.log(tmp)
-                    a = 0.5*(5 + k - z)
-                    if a.real < 0.5:
-                        tmp = complex(pfac[0])
-                        for w in range(1, 9): tmp += pfac[w] / ((-a) + w)
-                        t = (-a) + 7.5
-                        part2 = clogpi - cmath.log(cmath.sin(math.pi*a)) - \
-                            (ln2pio2 + ((-a) + 0.5)*cmath.log(t) - t + cmath.log(tmp))
-                    else:
-                        tmp = complex(pfac[0])
-                        for w in range(1, 9): tmp += pfac[w] / ((a-1) + w)
-                        t = (a-1) + 7.5
-                        part2 = ln2pio2 + ((a-1) + 0.5)*cmath.log(t) - t + cmath.log(tmp)
-                    gl[j, k-ks, q] = (z-1)*(z-2)*cmath.exp((z-2)*ln2+part1-part2)
-            # the case-0 kernel with z -> z-2, so the same
-            # Gamma(a+1) = a*Gamma(a) step gives
-            # gl[k]/gl[k-2] = (k-4+z)/(k+3-z)
-            # OpenMP: parallel for schedule(static) over q (C line 8750)
-            for q in range(0, int(N[j, 2])//2+1):
-                for k in range(ks + 2, ke):
-                    z = nu + 1j*eta_m[j, q]
-                    gl[j, k-ks, q] = gl[j, k-ks-2, q] * (k - 4 + z) / (k + 3 - z)
-        else:
-            # default (C lines 8759-8763)
-            log.log_fatal("unsupported derivative = %d", cfg[j].derivative)
-            raise SystemExit(1)
+                    for k in range(ks + 2, ke):
+                        z = nu + 1j*eta_m[j, q]
+                        gl[j, k-ks, q] = gl[j, k-ks-2, q] * (k - 4 + z) / (k + 3 - z)
+            else:
+                # default (C lines 8759-8763)
+                log.log_fatal("unsupported derivative = %d", cfg[j].derivative)
+                raise SystemExit(1)
 
     # Per-component table of x^nu on the reversed grid, precomputed so
     # the SIMD normalization below multiplies instead of calling pow()
@@ -8555,6 +9319,12 @@ def cfftlog_ells_p2(x: np.ndarray, Nx: int, cfg: list, LMAX: int, y: np.ndarray,
         for q in range(Nx):
             xr = x[Nx - 1 - q]
             x_pow_nu[j, q] = xr if (cfg[j].nu == 1.0) else math.pow(xr, cfg[j].nu)
+
+    if accel.USE_NUMBA:  # the Numba kernels of the loop below (accel.py), the inverse FFTs as there
+        _cfftlog_ells_p2_rows(Nx, cfg, y, Fy, toutfwd, eta_m, N, ks, kmax, converged, active, SIZE1, SIZE2, gl, outfwd,
+                              outbcw, planb, base_j, x_pow_nu, sqrtpi)
+        x_pow_nu = None
+        return
 
     # The inverse transforms per row, component, and multipole (C lines 8778-8884).
     for i in range(SIZE1):
@@ -8660,6 +9430,200 @@ def cfftlog_ells_p2(x: np.ndarray, Nx: int, cfg: list, LMAX: int, y: np.ndarray,
     # free((void*) x_pow_nu): nothing in Python (C line 8885)
     x_pow_nu = None
     return
+
+
+@accel.njit
+def _cfftlog_ells_p2_y_nb(SIZE1, Nx, ks, kmax, x, y):
+    """Numba kernel of cfftlog_ells_p2's loop that fills y[i][k][q] = (k + 1)/x[Nx-1-q], in its operations.
+
+    Parameters: SIZE1, Nx, ks, kmax: as there; x [Nx]; y [SIZE1][LMAX][>=Nx], written for k = ks..kmax-1.
+    Returns: nothing.
+    """
+    for i in range(SIZE1):
+        for q in range(Nx):
+            for k in range(ks, kmax):
+                y[i, k, q] = (k + 1.) / x[Nx - 1 - q]
+
+
+@accel.njit_inline
+def _cfftlog_lngamma_part_nb(a, pfac, clogpi, ln2pio2):
+    """The ln Gamma(a) of cfftlog_ells_p2's gl loop (Lanczos, with the reflection for Re a < 1/2), in its complex
+    operations: cmath's log and sin through accel's twins, and the division of the NumPy float pfac[w] as NumPy
+    divides (accel.cdiv_np). Returns (value, False), or (0, True) when an argument of log or sin is not finite."""
+    if a.real < 0.5:
+        tmp = complex(pfac[0], 0.0)
+        for w in range(1, 9): tmp += accel.cdiv_np(complex(pfac[w], 0.0), (-a) + w)
+        t = (-a) + 7.5
+        s = math.pi*a
+        if not (math.isfinite(s.real) and math.isfinite(s.imag) and math.isfinite(t.real) and math.isfinite(t.imag)
+                and math.isfinite(tmp.real) and math.isfinite(tmp.imag)):
+            return 0j, True
+        sn = accel.csin(s)
+        if not (math.isfinite(sn.real) and math.isfinite(sn.imag)):
+            return 0j, True
+        return clogpi - accel.clog(sn) - (ln2pio2 + ((-a) + 0.5)*accel.clog(t) - t + accel.clog(tmp)), False
+    tmp = complex(pfac[0], 0.0)
+    for w in range(1, 9): tmp += accel.cdiv_np(complex(pfac[w], 0.0), (a-1) + w)
+    t = (a-1) + 7.5
+    if not (math.isfinite(t.real) and math.isfinite(t.imag) and math.isfinite(tmp.real) and math.isfinite(tmp.imag)):
+        return 0j, True
+    return ln2pio2 + ((a-1) + 0.5)*accel.clog(t) - t + accel.clog(tmp), False
+
+
+@accel.njit
+def _cfftlog_ells_p2_gl_nb(SIZE2, ks, ke, nq, deriv, nus, eta_m, pfac, clogpi, ln2pio2, ln2, gl):
+    """Numba kernel of cfftlog_ells_p2's loop over the components that fills gl: the Gamma-function ratio at the
+    block's first two multipoles, then the recurrence, for derivative 0, 1, or 2, in the plain loop's complex
+    operations and order, cmath through accel's twins; the recurrence divides a NumPy complex (an entry of gl), so
+    as NumPy divides (accel.cdiv_np).
+
+    Parameters: SIZE2, ks, ke; nq [SIZE2]: N[j][2]/2 + 1; deriv, nus [SIZE2]: cfg[j].derivative (0, 1, or 2) and
+        cfg[j].nu; eta_m; pfac [9]; clogpi, ln2pio2, ln2: as there; gl [SIZE2][BLOCK][>=nq] (complex), written.
+    Returns: True, or False when an argument of cmath's log, sin, or exp is not finite (the caller then runs the
+        plain loop, which gives cmath's special values).
+    """
+    for j in range(SIZE2):
+        nu = nus[j]
+        d = deriv[j]
+        ks2 = (ks + 2) if (ks + 2 < ke) else ke
+        for k in range(ks, ks2):
+            for q in range(0, nq[j]):
+                z = nu + 1j*eta_m[j, q]
+                if d == 0:
+                    a1 = 0.5*(k + z)
+                    a2 = 0.5*(3 + k - z)
+                elif d == 1:
+                    a1 = 0.5*(k + z - 1.)
+                    a2 = 0.5*(4 + k - z)
+                else:
+                    a1 = 0.5*(k + z - 2)
+                    a2 = 0.5*(5 + k - z)
+                part1, bad1 = _cfftlog_lngamma_part_nb(a1, pfac, clogpi, ln2pio2)
+                part2, bad2 = _cfftlog_lngamma_part_nb(a2, pfac, clogpi, ln2pio2)
+                if bad1 or bad2:
+                    return False
+                if d == 0:
+                    e = z*ln2 + part1 - part2
+                elif d == 1:
+                    e = (z-1)*ln2 + part1 - part2
+                else:
+                    e = (z-2)*ln2+part1-part2
+                if not (math.isfinite(e.real) and math.isfinite(e.imag)):
+                    return False
+                if d == 0:
+                    gl[j, k-ks, q] = accel.cexp(e)
+                elif d == 1:
+                    gl[j, k-ks, q] = -(z-1)*accel.cexp(e)
+                else:
+                    gl[j, k-ks, q] = (z-1)*(z-2)*accel.cexp(e)
+        for q in range(0, nq[j]):
+            for k in range(ks + 2, ke):
+                z = nu + 1j*eta_m[j, q]
+                if d == 0:
+                    gl[j, k-ks, q] = accel.cdiv_np(gl[j, k-ks-2, q] * (k-2+z), k + 1 - z)
+                elif d == 1:
+                    gl[j, k-ks, q] = accel.cdiv_np(gl[j, k-ks-2, q] * (k - 3 + z), k + 2 - z)
+                else:
+                    gl[j, k-ks, q] = accel.cdiv_np(gl[j, k-ks-2, q] * (k - 4 + z), k + 3 - z)
+    return True
+
+
+def _cfftlog_ells_p2_rows(Nx: int, cfg: list, y: np.ndarray, Fy: np.ndarray, toutfwd: np.ndarray, eta_m: np.ndarray,
+                          N: np.ndarray, ks: int, kmax: int, converged: np.ndarray, active: np.ndarray | None,
+                          SIZE1: int, SIZE2: int, gl: np.ndarray, outfwd: np.ndarray, outbcw: np.ndarray, planb: list,
+                          base_j: np.ndarray, x_pow_nu: np.ndarray, sqrtpi: float) -> None:
+    """Not in the C: cfftlog_ells_p2's loop over (row, component, multipole) on the Numba path. The rows to
+    transform are listed in the loop's order; one kernel forms every row's phased input (the plain loop's phasor
+    recurrence), the inverse FFTs run row by row through fftw.py as there, and a second kernel applies the
+    normalization; inactive slots are zero-filled. The values are the plain loop's (tests/test_kernels.py). The
+    inverse FFTs run in one batched call per component (fftw.fftw_execute_dft_c2r_rows), with the row-by-row values.
+    """
+    rows = []
+    for i in range(SIZE1):
+        if converged[i]: continue
+        for j in range(SIZE2):
+            for k in range(ks, kmax):
+                if active is not None and not active[i][j]:
+                    Fy[i, j, k, :Nx] = 0.0
+                    continue
+                rows.append((i, j, k))
+    if not rows:
+        return
+    idx = np.array(rows, dtype=np.int64)
+    nq = np.array([int(N[j, 2])//2 + 1 for j in range(SIZE2)], dtype=np.int64)
+    spec = np.empty((len(rows), int(np.max(nq))), dtype=np.complex128)
+    _cfftlog_ells_p2_phase_nb(idx, SIZE2, ks, nq, y, toutfwd, eta_m, gl, base_j, spec)
+    nfft = np.array([int(N[j, 2]) for j in range(SIZE2)], dtype=np.int64)
+    npad = np.array([int(N[j, 0]) for j in range(SIZE2)], dtype=np.int64)
+    nu = np.array([cfg[j].nu for j in range(SIZE2)])
+    obs = np.empty((len(rows), int(np.max(nfft))))
+    # The inverse FFTs, the rows of each component in one batched call (the values of the row-by-row calls); the
+    # scratch rows outfwd[0] and outbcw[0] are left as the row-by-row calls leave them (the last row's).
+    comp = idx[:, 1]
+    for j in range(SIZE2):
+        sel = np.nonzero(comp == j)[0]
+        if sel.size == 0:
+            continue
+        out_j = np.empty((sel.size, int(nfft[j])))
+        fftw.fftw_execute_dft_c2r_rows(planb[j], spec[sel, :nq[j]], out_j)
+        obs[sel, :nfft[j]] = out_j
+    j = rows[-1][1]
+    outfwd[0, :nq[j]] = spec[len(rows) - 1, :nq[j]]
+    outbcw[0, :nfft[j]] = obs[len(rows) - 1, :nfft[j]]
+    _cfftlog_ells_p2_scale_nb(idx, Nx, nfft, npad, nu, sqrtpi, obs, x_pow_nu, Fy)
+
+
+@accel.njit
+def _cfftlog_ells_p2_phase_nb(idx, SIZE2, ks, nq, y, toutfwd, eta_m, gl, base_j, spec):
+    """Numba kernel of the phase loop of cfftlog_ells_p2 for the listed rows: spec[r][q] = conj(toutfwd * phasor *
+    gl), the phasor by the plain loop's recurrence, refreshed exactly every 1024 steps, in its operations.
+
+    Parameters: idx [nrows][3]: (i, j, k) of each row; SIZE2, ks; nq [SIZE2]: N[j][2]/2 + 1; y, toutfwd, eta_m, gl,
+        base_j: as cfftlog_ells_p2's; spec [nrows][>=max nq] (complex), written.
+    Returns: nothing.
+    """
+    for r in range(idx.shape[0]):
+        i = idx[r, 0]
+        j = idx[r, 1]
+        k = idx[r, 2]
+        lnbase = math.log(base_j[j] * y[i, k, 0])
+        delta_phase = -eta_m[j, 1] * lnbase
+        step_im = math.sin(delta_phase)
+        step_re = math.cos(delta_phase)
+        phasor_re = 1.0
+        phasor_im = 0.0
+        for q in range(nq[j]):
+            val = toutfwd[i*SIZE2+j, q]
+            if q > 0 and (q % 1024) == 0:
+                exact_phase = -eta_m[j, q] * lnbase
+                phasor_im = math.sin(exact_phase)
+                phasor_re = math.cos(exact_phase)
+            val *= phasor_re + 1j * phasor_im
+            new_re = phasor_re*step_re - phasor_im*step_im
+            new_im = phasor_re*step_im + phasor_im*step_re
+            phasor_re = new_re
+            phasor_im = new_im
+            val *= gl[j, k-ks, q]
+            spec[r, q] = np.conj(val)
+
+
+@accel.njit
+def _cfftlog_ells_p2_scale_nb(idx, Nx, nfft, npad, nu, sqrtpi, obs, x_pow_nu, Fy):
+    """Numba kernel of cfftlog_ells_p2's normalization for the listed rows: Fy[i][j][k][q] = (ob[q]*prefactor)*
+    xnu[q], ob the inverse transform past the front guard band, in the plain loop's operations (its vector lanes and
+    scalar tail compute the same products).
+
+    Parameters: idx [nrows][3]; Nx; nfft, npad, nu [SIZE2]: N[j][2], N[j][0], cfg[j].nu; sqrtpi; obs [nrows][>=nfft]:
+        the transforms; x_pow_nu [SIZE2][>=Nx]; Fy, written.
+    Returns: nothing.
+    """
+    for r in range(idx.shape[0]):
+        i = idx[r, 0]
+        j = idx[r, 1]
+        k = idx[r, 2]
+        prefactor = sqrtpi / (4.0 * nfft[j] * math.pow(float(k + 1), nu[j]))
+        for q in range(Nx):
+            Fy[i, j, k, q] = obs[r, npad[j] + q] * prefactor * x_pow_nu[j, q]
 
 
 # ---------------------------------------------------------------------------
@@ -8920,7 +9884,9 @@ def C_cl_tomo_core(Cl: np.ndarray, LMAX: np.ndarray, tol: float, runs: np.ndarra
 
     # The chi grid and the radial kernels (C lines 9127-9152).
     # OpenMP: parallel for schedule(static) over j (C line 9127)
-    for j in range(nchi):
+    rows_nb = accel.USE_NUMBA and nonlimber_radial_rows_numba(  # the Numba kernel of the loop below (accel.py)
+        nchi, nbins, 0, chi_min, dlnchi, real_coverH0, zlo, zhi, rsd, x, fx)
+    for j in range(0 if rows_nb else nchi):
         x[j] = chi_min * math.exp(dlnchi * j)
         chi = x[j]/real_coverH0
         a = cosmo3D.a_chi(chi)
@@ -8984,7 +9950,9 @@ def C_cl_tomo_core(Cl: np.ndarray, LMAX: np.ndarray, tol: float, runs: np.ndarra
     apiv = np.empty(nbins)
     invgf2piv = np.empty(nbins)
     for i in range(nbins):
-        if COSMO2D_FKEM_PIVOT_Z0:  # #ifdef COSMO2D_FKEM_PIVOT_Z0
+        # Not in the C: settings.cosmolike_version "dc1" keeps the z = 0 anchor of the June 2025 code (before core
+        # 3c9ed69, "cosmo2D: per-lens-bin pivot for the FKEM separable spectrum," Sep 28, 2026).
+        if COSMO2D_FKEM_PIVOT_Z0 or settings.is_dc1():  # #ifdef COSMO2D_FKEM_PIVOT_Z0
             apiv[i] = 1.0
         else:
             apiv[i] = 1.0/(1.0 + redshift_spline.zmean(i))
@@ -9053,6 +10021,9 @@ def C_cl_tomo_core(Cl: np.ndarray, LMAX: np.ndarray, tol: float, runs: np.ndarra
             for i in range(nbins):
                 kk = ke if (ke < LMAX[i]) else int(LMAX[i])
                 for k in range(ks, kk):
+                    if accel.USE_NUMBA:  # the loop below as one array operation
+                        Fy[i, 2, k, :nchi] = 0.0
+                        continue
                     for q in range(nchi):
                         Fy[i, 2, k, q] = 0.0
 
@@ -9062,23 +10033,27 @@ def C_cl_tomo_core(Cl: np.ndarray, LMAX: np.ndarray, tol: float, runs: np.ndarra
             kk = ke if (ke < LMAX[i]) else int(LMAX[i])
 
             # OpenMP: parallel for collapse(2) schedule(static) over (k, q) (C line 9273)
-            for k in range(ks, kk):
-                for q in range(nchi):
-                    ell_prefactor = k * (k + 1.)
-                    ty = y[i, k, q]
-                    k1cH0 = ty*real_coverH0
-                    # bmag is per-bin only (BMAG_PER_BIN is the one supported
-                    # model, and gbmag ignores its z argument there), so the
-                    # z = 0 evaluation is exact at every chi node
-                    bmag = bias.gbmag(0., i)
-                    F = Fy[i, 0, k, q] + Fy[i, 1, k, q] + \
-                        bmag*ell_prefactor*Fy[i, 2, k, q]/(ty*ty)
-                    vres[i, k, q] = F*F*(k1cH0*k1cH0*k1cH0) * \
-                        cosmo3D.p_lin(k1cH0, apiv[i])*invgf2piv[i]
-            # OpenMP: parallel for over k (C line 9290)
-            for k in range(ks, kk):
-                tcl = basics.simd_array_sum(vres[i, k], nchi)
-                Cl[i, k] = tcl * dlnk * 2. / math.pi + CLnl[i, k] - CLlin[i, k]
+            if accel.USE_NUMBA:  # the Numba kernel of the two loops below (accel.py)
+                _C_cl_tomo_core_rows_nb(i, ks, kk, nchi, y, Fy, real_coverH0, bias.gbmag(0., i), apiv[i], invgf2piv[i],
+                                        cosmo3D.p_lin_args(), vres, dlnk, CLnl, CLlin, Cl)
+            else:
+                for k in range(ks, kk):
+                    for q in range(nchi):
+                        ell_prefactor = k * (k + 1.)
+                        ty = y[i, k, q]
+                        k1cH0 = ty*real_coverH0
+                        # bmag is per-bin only (BMAG_PER_BIN is the one supported
+                        # model, and gbmag ignores its z argument there), so the
+                        # z = 0 evaluation is exact at every chi node
+                        bmag = bias.gbmag(0., i)
+                        F = Fy[i, 0, k, q] + Fy[i, 1, k, q] + \
+                            bmag*ell_prefactor*Fy[i, 2, k, q]/(ty*ty)
+                        vres[i, k, q] = F*F*(k1cH0*k1cH0*k1cH0) * \
+                            cosmo3D.p_lin(k1cH0, apiv[i])*invgf2piv[i]
+                # OpenMP: parallel for over k (C line 9290)
+                for k in range(ks, kk):
+                    tcl = basics.simd_array_sum(vres[i, k], nchi)
+                    Cl[i, k] = tcl * dlnk * 2. / math.pi + CLnl[i, k] - CLlin[i, k]
             L = kk - 1  # check convergeence
 
             denom = CLnl[i, L]
@@ -9097,6 +10072,32 @@ def C_cl_tomo_core(Cl: np.ndarray, LMAX: np.ndarray, tol: float, runs: np.ndarra
     toutfwd = None
     eta_m = None
     return CLnl
+
+
+@accel.njit
+def _C_cl_tomo_core_rows_nb(i, ks, kk, nchi, y, Fy, real_coverH0, bmag, apiv, invgf2piv, plin_args, vres, dlnk, CLnl,
+                            CLlin, Cl):
+    """Numba kernel of C_cl_tomo_core's two loops over the block's multipoles of lens bin i: the FFTLog integrand
+    (P_lin through its twin) and its sum (basics.simd_array_sum's lanes), plus the two Limber terms, in the plain
+    loops' operations.
+
+    Parameters: i; ks, kk: the multipoles; nchi; y, Fy: as there; real_coverH0; bmag: gbmag(0, i); apiv,
+        invgf2piv: bin i's pivot and 1/D(a_piv)^2; plin_args: cosmo3D.p_lin_args(); vres [nbins][LNL][>=nchi]
+        (row i written); dlnk; CLnl, CLlin [nbins][LNL]; Cl [nbins][>=LNL] (row i written).
+    Returns: nothing.
+    """
+    for k in range(ks, kk):
+        for q in range(nchi):
+            ell_prefactor = k * (k + 1.)
+            ty = y[i, k, q]
+            k1cH0 = ty*real_coverH0
+            F = Fy[i, 0, k, q] + Fy[i, 1, k, q] + \
+                bmag*ell_prefactor*Fy[i, 2, k, q]/(ty*ty)
+            vres[i, k, q] = F*F*(k1cH0*k1cH0*k1cH0) * \
+                cosmo3D._p_lin_nb(k1cH0, apiv, plin_args)*invgf2piv
+    for k in range(ks, kk):
+        tcl = basics._simd_array_sum_nb(vres[i, k], nchi)
+        Cl[i, k] = tcl * dlnk * 2. / math.pi + CLnl[i, k] - CLlin[i, k]
 
 
 # ---------------------------------------------------------------------------
@@ -9532,7 +10533,9 @@ def C_gs_tomo_core(Cl: np.ndarray, LMAX: np.ndarray, tol: float, runs: np.ndarra
     # The radial kernels on the chi grid: lens rows (density, RSD, magnification), then source rows (slot 2)
     # (C lines 9734-9768).
     # OpenMP: parallel for schedule(static) over j (C line 9734)
-    for j in range(nchi):
+    rows_nb = accel.USE_NUMBA and nonlimber_radial_rows_numba(  # the Numba kernel of the loop below (accel.py)
+        nchi, nlens, nsrc, chi_min, dlnchi, real_coverH0, zlo, zhi, int(1 == include_RSD_GS), x, fx)
+    for j in range(0 if rows_nb else nchi):
         x[j] = chi_min * math.exp(dlnchi * j)
         chi = x[j]/real_coverH0
         a = cosmo3D.a_chi(chi)
@@ -9648,6 +10651,10 @@ def C_gs_tomo_core(Cl: np.ndarray, LMAX: np.ndarray, tol: float, runs: np.ndarra
         converged[nz] = 0
         LMAX[nz] = LNL
     all_done = 0
+    if accel.USE_NUMBA:  # the pairs' bins and the lens bins' magnification bias, for the kernels below
+        zl_of = np.array([redshift_spline.ZL(nz) for nz in range(NSIZE)], dtype=np.int64)
+        zs_of = np.array([redshift_spline.ZS(nz) for nz in range(NSIZE)], dtype=np.int64)
+        bmag_of = np.array([bias.gbmag(0., zl) for zl in range(nlens)])
 
     # The runs (C lines 9861-9960).
     r = 0
@@ -9681,49 +10688,55 @@ def C_gs_tomo_core(Cl: np.ndarray, LMAX: np.ndarray, tol: float, runs: np.ndarra
                         SIZE1,
                         SIZE2)
 
-        # y does not depend on the row, so P_lin is evaluated once per
-        # (lens bin, l, q) and shared by every source pair of that lens bin
-        # (the pivot spectrum differs per lens bin).
-        # (C lines 9893-9912)
-        # OpenMP: parallel for collapse(2) schedule(static) over (k, q) (C line 9896)
-        for k in range(ks, ke):
-            for q in range(nchi):
-                ty = y[0, k, q]
-                IY2[k-ks, q] = 1.0/(ty*ty)
-        # OpenMP: parallel for collapse(3) schedule(static) over (zl, k, q) (C line 9903)
-        for zl in range(structs.redshift.clustering_nbin):
+        if accel.USE_NUMBA:  # the Numba kernels of the three loops below (accel.py)
+            _C_gs_tomo_core_pk_nb(structs.redshift.clustering_nbin, ks, ke, nchi, y[0], real_coverH0, apivL, invgf2L,
+                                  PK, IY2, cosmo3D.p_lin_args())
+            _C_gs_tomo_core_sum_nb(NSIZE, ks, ke, nchi, nlens, zl_of, zs_of, bmag_of, converged, Fy, PK, IY2, dlnk,
+                                   CLnl, CLlin, Cl)
+        else:
+            # y does not depend on the row, so P_lin is evaluated once per
+            # (lens bin, l, q) and shared by every source pair of that lens bin
+            # (the pivot spectrum differs per lens bin).
+            # (C lines 9893-9912)
+            # OpenMP: parallel for collapse(2) schedule(static) over (k, q) (C line 9896)
             for k in range(ks, ke):
                 for q in range(nchi):
-                    k1cH0 = y[0, k, q]*real_coverH0
-                    PK[zl, k-ks, q] = ((k1cH0*k1cH0*k1cH0) *
-                                       cosmo3D.p_lin(k1cH0, apivL[zl])*invgf2L[zl])
+                    ty = y[0, k, q]
+                    IY2[k-ks, q] = 1.0/(ty*ty)
+            # OpenMP: parallel for collapse(3) schedule(static) over (zl, k, q) (C line 9903)
+            for zl in range(structs.redshift.clustering_nbin):
+                for k in range(ks, ke):
+                    for q in range(nchi):
+                        k1cH0 = y[0, k, q]*real_coverH0
+                        PK[zl, k-ks, q] = ((k1cH0*k1cH0*k1cH0) *
+                                           cosmo3D.p_lin(k1cH0, apivL[zl])*invgf2L[zl])
 
-        # The FFTLog term of each pair, plus the two Limber terms (C lines 9914-9941).
-        # OpenMP: parallel for collapse(2) schedule(static) over (nz, k) (C line 9914)
-        for nz in range(NSIZE):
-            for k in range(ks, ke):
-                if converged[nz]: continue
-                if k < 2:  # spin-2: C_gs(l < 2) = 0
-                    Cl[nz, k] = 0.0
-                    continue
-                zl = redshift_spline.ZL(nz)
-                zs = redshift_spline.ZS(nz)
-                bmag = bias.gbmag(0., zl)
-                lp = k*(k + 1.)
-                ep2x = math.sqrt((k - 1.)*k*(k + 1.)*(k + 2.))
-                fd = Fy[zl, 0, k]   # restrict
-                fr = Fy[zl, 1, k]   # restrict
-                fm = Fy[zl, 2, k]   # restrict
-                fs = Fy[nlens + zs, 2, k]  # restrict
-                pk = PK[zl, k-ks]   # restrict
-                iy2 = IY2[k-ks]     # restrict
-                sum = 0.0
-                # OpenMP: simd reduction(+:sum) (C line 9934); the C may add in vector lanes, the Python adds in
-                # order, so the last bits may differ
-                for q in range(nchi):
-                    FL = fd[q] + fr[q] + bmag*lp*fm[q]*iy2[q]
-                    sum += FL*fs[q]*iy2[q]*pk[q]
-                Cl[nz, k] = ep2x*sum*dlnk*2./math.pi + CLnl[nz, k] - CLlin[nz, k]
+            # The FFTLog term of each pair, plus the two Limber terms (C lines 9914-9941).
+            # OpenMP: parallel for collapse(2) schedule(static) over (nz, k) (C line 9914)
+            for nz in range(NSIZE):
+                for k in range(ks, ke):
+                    if converged[nz]: continue
+                    if k < 2:  # spin-2: C_gs(l < 2) = 0
+                        Cl[nz, k] = 0.0
+                        continue
+                    zl = redshift_spline.ZL(nz)
+                    zs = redshift_spline.ZS(nz)
+                    bmag = bias.gbmag(0., zl)
+                    lp = k*(k + 1.)
+                    ep2x = math.sqrt((k - 1.)*k*(k + 1.)*(k + 2.))
+                    fd = Fy[zl, 0, k]   # restrict
+                    fr = Fy[zl, 1, k]   # restrict
+                    fm = Fy[zl, 2, k]   # restrict
+                    fs = Fy[nlens + zs, 2, k]  # restrict
+                    pk = PK[zl, k-ks]   # restrict
+                    iy2 = IY2[k-ks]     # restrict
+                    sum = 0.0
+                    # OpenMP: simd reduction(+:sum) (C line 9934); the C may add in vector lanes, the Python adds in
+                    # order, so the last bits may differ
+                    for q in range(nchi):
+                        FL = fd[q] + fr[q] + bmag*lp*fm[q]*iy2[q]
+                        sum += FL*fs[q]*iy2[q]*pk[q]
+                    Cl[nz, k] = ep2x*sum*dlnk*2./math.pi + CLnl[nz, k] - CLlin[nz, k]
 
         # check convergence (C lines 9943-9955)
         for nz in range(NSIZE):
@@ -9750,6 +10763,142 @@ def C_gs_tomo_core(Cl: np.ndarray, LMAX: np.ndarray, tol: float, runs: np.ndarra
     PK = None
     IY2 = None
     return CLnl
+
+
+@accel.njit_inline
+def _nonlimber_lens_rows_nb(j, nlens, chi, a, z, fK, D, f, hoverh0_a, real_coverH0, zlo, zhi, rsd, fx, Omega_m,
+                            nzl_args, gl_args, b_args):
+    """The lens rows of C_gs_tomo_core's and C_cl_tomo_core's radial kernels at chi node j (density, RSD,
+    magnification), through the twins, in the plain loops' operations; inlined into the kernels below."""
+    for i in range(nlens):
+        if z < zlo[i] or z > zhi[i]:
+            fx[i, 0, j] = 0.
+            fx[i, 1, j] = 0.
+            fx[i, 2, j] = 0.
+        else:
+            pf = redshift_spline._nz_lens_photoz_nb(z, i, nzl_args)
+            WM = radial_weights._W_mag_nb(a, fK, i, Omega_m, gl_args)
+            fx[i, 0, j] = chi*pf*D*hoverh0_a*bias._gb1_nb(z, i, b_args)
+            fx[i, 1, j] = -chi*pf*D*hoverh0_a*f if (1 == rsd) else 0.0
+            fx[i, 2, j] = (WM/fK/(real_coverH0*real_coverH0))*D  # [Mpc^-2]
+
+
+@accel.njit
+def _nonlimber_radial_rows_nb(nchi, nlens, nsrc, chi_min, dlnchi, real_coverH0, zlo, zhi, rsd, x, fx, Omega_m,
+                              a_args, chi_args, g_args, nzl_args, gl_args, b_args, nzs_args, gt_args, ia_args,
+                              with_sources):
+    """Numba kernel of the loop over the chi grid that fills x and the radial kernels fx of C_gs_tomo_core (lens and
+    source rows; with_sources) and C_cl_tomo_core (lens rows; nsrc 0), with a_chi, hoverh0, growfac_all, and the
+    radial weights through their twins, in the plain loops' operations.
+
+    Parameters: nchi, nlens, nsrc; chi_min, dlnchi, real_coverH0; zlo, zhi [nlens]: the Limber lens ranges; rsd (0
+        or 1); x [nchi], fx [nlens+nsrc][3][nchi], written; Omega_m; the twins' arguments (cosmo3D.a_chi_args,
+        chi_args, f_growth_args; redshift_spline.nz_lens_photoz_args, g_lens_args; bias.bias_args; for the source
+        rows nz_source_photoz_args, g_tomo_args, IA.IA_args, else any tuples of those types, unused).
+    Returns: True, or False when a scale factor is outside (0, 1), the radial weights' fatal error (the caller then
+        runs the plain loop, which reports it).
+    """
+    for j in range(nchi):
+        x[j] = chi_min * math.exp(dlnchi * j)
+        chi = x[j]/real_coverH0
+        a = cosmo3D._a_chi_nb(chi, a_args)
+        if not (a > 0) or not (a < 1):
+            return False
+        z = 1. / a - 1.
+        hoverh0_a = cosmo3D._hoverh0_nb(a, chi_args)
+        fK = chi
+        D, f = cosmo3D._norm_growfac_all_nb(a, True, g_args)
+        _nonlimber_lens_rows_nb(j, nlens, chi, a, z, fK, D, f, hoverh0_a, real_coverH0, zlo, zhi, rsd, fx, Omega_m,
+                                nzl_args, gl_args, b_args)
+        if with_sources:
+            for js in range(nsrc):
+                i = nlens + js
+                WK = radial_weights._W_kappa_nb(a, fK, js, Omega_m, gt_args)
+                WS = radial_weights._W_source_nb(a, js, hoverh0_a, nzs_args)
+                C1 = IA._IA_A1_Z1_nb(a, D, js, ia_args)
+                fx[i, 0, j] = 0.
+                fx[i, 1, j] = 0.
+                fx[i, 2, j] = ((WK - WS*C1)/fK/(real_coverH0*real_coverH0))*D  # [Mpc^-2]
+    return True
+
+
+def nonlimber_radial_rows_numba(nchi: int, nlens: int, nsrc: int, chi_min: float, dlnchi: float, real_coverH0: float,
+                                zlo: np.ndarray, zhi: np.ndarray, rsd: int, x: np.ndarray, fx: np.ndarray) -> bool:
+    """Not in the C: x and fx of C_gs_tomo_core (nsrc > 0) or C_cl_tomo_core (nsrc = 0) through
+    _nonlimber_radial_rows_nb, or False when the twins do not cover the models (the Akima n(z), a bias model other
+    than b1 per bin or as a power law, the IA_NLA_LF amplitude) or a scale factor is out of range; the caller then runs
+    its plain loop. The source tables are not touched when nsrc = 0 (the lens tables' arguments stand in, unused)."""
+    nzl_args = redshift_spline.nz_lens_photoz_args()
+    b_args = bias.bias_args()
+    if nzl_args is None or b_args is None:
+        return False
+    gl_args = redshift_spline.g_lens_args()
+    if nsrc > 0:
+        nzs_args = redshift_spline.nz_source_photoz_args()
+        ia_args = IA.IA_args()
+        if nzs_args is None or ia_args is None:
+            return False
+        gt_args = redshift_spline.g_tomo_args()
+    else:  # placeholders of the right types, never read
+        nzs_args = (nzl_args[0], nzl_args[1], nzl_args[2], nzl_args[3], nzl_args[4])
+        gt_args = gl_args
+        ia_args = (0, np.zeros((1, 1)), 1.0, 0.0, 0.0)
+    return _nonlimber_radial_rows_nb(nchi, nlens, nsrc, chi_min, dlnchi, real_coverH0, zlo, zhi, rsd, x, fx,
+                                     float(structs.cosmology.Omega_m), cosmo3D.a_chi_args(), cosmo3D.chi_args(),
+                                     cosmo3D.f_growth_args(), nzl_args, gl_args, b_args, nzs_args, gt_args, ia_args,
+                                     nsrc > 0)
+
+
+@accel.njit
+def _C_gs_tomo_core_pk_nb(nlens, ks, ke, nchi, y0, real_coverH0, apivL, invgf2L, PK, IY2, plin_args):
+    """Numba kernel of C_gs_tomo_core's loops over the block's multipoles that fill 1/y^2 and the pivot spectrum
+    times k^3 (P_lin through its twin), in their operations.
+
+    Parameters: nlens; ks, ke: the block; nchi; y0 [LNL][nchi], y of row 0; real_coverH0; apivL, invgf2L [nlens];
+        PK [nlens][BLOCK][>=nchi], IY2 [BLOCK][>=nchi], written; plin_args: cosmo3D.p_lin_args().
+    Returns: nothing.
+    """
+    for k in range(ks, ke):
+        for q in range(nchi):
+            ty = y0[k, q]
+            IY2[k-ks, q] = 1.0/(ty*ty)
+    for zl in range(nlens):
+        for k in range(ks, ke):
+            for q in range(nchi):
+                k1cH0 = y0[k, q]*real_coverH0
+                PK[zl, k-ks, q] = ((k1cH0*k1cH0*k1cH0) *
+                                   cosmo3D._p_lin_nb(k1cH0, apivL[zl], plin_args)*invgf2L[zl])
+
+
+@accel.njit
+def _C_gs_tomo_core_sum_nb(NSIZE, ks, ke, nchi, nlens, zl_of, zs_of, bmag_of, converged, Fy, PK, IY2, dlnk, CLnl,
+                           CLlin, Cl):
+    """Numba kernel of C_gs_tomo_core's loop over (pair, multipole) of the block: the FFTLog sum over q in increasing
+    q, plus the two Limber terms, in the plain loop's operations.
+
+    Parameters: NSIZE, ks, ke, nchi, nlens; zl_of, zs_of [NSIZE]: ZL and ZS of each pair; bmag_of [nlens]:
+        gbmag(0, zl); converged [NSIZE]; Fy [SIZE1][3][LNL][>=nchi]; PK, IY2: from _C_gs_tomo_core_pk_nb; dlnk;
+        CLnl, CLlin [NSIZE][LNL]; Cl [NSIZE][>=LNL], written for the pairs not converged.
+    Returns: nothing.
+    """
+    for nz in range(NSIZE):
+        for k in range(ks, ke):
+            if converged[nz]:
+                continue
+            if k < 2:
+                Cl[nz, k] = 0.0
+                continue
+            zl = zl_of[nz]
+            zs = zs_of[nz]
+            bmag = bmag_of[zl]
+            lp = k*(k + 1.)
+            ep2x = math.sqrt((k - 1.)*k*(k + 1.)*(k + 2.))
+            sum = 0.0
+            for q in range(nchi):
+                iy2 = IY2[k-ks, q]
+                FL = Fy[zl, 0, k, q] + Fy[zl, 1, k, q] + bmag*lp*Fy[zl, 2, k, q]*iy2
+                sum += FL*Fy[nlens + zs, 2, k, q]*iy2*PK[zl, k-ks, q]
+            Cl[nz, k] = ep2x*sum*dlnk*2./math.pi + CLnl[nz, k] - CLlin[nz, k]
 
 
 # ---------------------------------------------------------------------------

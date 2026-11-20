@@ -11,7 +11,7 @@ import math
 from pycosmolike.legacy.cosmolike import structs
 from pycosmolike.legacy.cosmolike import cosmo3D
 from pycosmolike.legacy.cosmolike import redshift_spline
-from pycosmolike.legacy import log
+from pycosmolike.legacy import accel, log
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +225,92 @@ def W_RSD(l: float, a0: float, a1: float, ni: int) -> float:
         redshift_spline.nz_lens_photoz(1./a1 - 1., ni) * cosmo3D.hoverh0(a1) * f_rsd(a1)
 
     return w
+
+
+@accel.njit_inline
+def _W_RSD_nb(l, a0, a1, ni, nz_args, chi_args, g_args):
+    """Twin of W_RSD for the Numba kernels (accel.py), in its operations (with f_rsd, nz_lens_photoz, and hoverh0
+    through their twins); the range checks are the caller's (a0, a1 in (0, 1), ni a lens bin).
+
+    Parameters: l, a0, a1, ni: as W_RSD's; nz_args, chi_args, g_args: the tuples of
+        redshift_spline.nz_lens_photoz_args, cosmo3D.chi_args, and cosmo3D.f_growth_args. Returns: the kernel.
+    """
+    f0 = cosmo3D._f_growth_nb(1.0 / a0 - 1.0, g_args)
+    f1 = cosmo3D._f_growth_nb(1.0 / a1 - 1.0, g_args)
+    n0 = redshift_spline._nz_lens_photoz_nb(1. / a0 - 1., ni, nz_args)
+    n1 = redshift_spline._nz_lens_photoz_nb(1. / a1 - 1., ni, nz_args)
+    h0 = cosmo3D._hoverh0_nb(a0, chi_args)
+    h1 = cosmo3D._hoverh0_nb(a1, chi_args)
+    w = (1 + 8. * l) / ((2. * l + 1.) * (2. * l + 1.)) * n0 * h0 * f0
+
+    w -= 4. / (2 * l + 3.) * math.sqrt((2 * l + 1.) / (2 * l + 3.)) * n1 * h1 * f1
+
+    return w
+
+
+@accel.njit_inline
+def _W_RSD_point_nb(a, ni, nz_args, chi_args, g_args):
+    """One evaluation point of _W_RSD_nb (W_RSD's twin): n_i(z(a)), H(a)/H0, and f_rsd(a), each through its twin as
+    _W_RSD_nb reads them; with _W_RSD_combine_nb, the same value as _W_RSD_nb. Parameters: a in (0, 1), ni; the
+    twins' arguments, as _W_RSD_nb's. Returns: (n, hoverh0, f)."""
+    f = cosmo3D._f_growth_nb(1.0 / a - 1.0, g_args)
+    n = redshift_spline._nz_lens_photoz_nb(1. / a - 1., ni, nz_args)
+    h = cosmo3D._hoverh0_nb(a, chi_args)
+    return n, h, f
+
+
+@accel.njit_inline
+def _W_RSD_combine_nb(l, n0, h0, f0, n1, h1, f1):
+    """W_RSD's two terms from the values of _W_RSD_point_nb at its two points, in W_RSD's operations and order."""
+    w = (1 + 8. * l) / ((2. * l + 1.) * (2. * l + 1.)) * n0 * h0 * f0
+    w -= 4. / (2 * l + 3.) * math.sqrt((2 * l + 1.) / (2 * l + 3.)) * n1 * h1 * f1
+    return w
+
+
+@accel.njit_inline
+def _W_kappa_nb(a, fK, nz, Omega_m, g_args):
+    """Twin of W_kappa for the Numba kernels (accel.py), in its operations (g_tomo through its twin); the range
+    checks are the caller's (a in (0, 1), nz a source bin).
+
+    Parameters: a, fK, nz: as W_kappa's; Omega_m, cosmology.Omega_m; g_args, the tuple of redshift_spline.g_tomo_args.
+    Returns: the convergence kernel.
+    """
+    return (1.5*Omega_m*fK/a) * redshift_spline._g_tomo_nb(a, nz, g_args)
+
+
+@accel.njit_inline
+def _W_mag_nb(a, fK, nz, Omega_m, g_args):
+    """Twin of W_mag for the Numba kernels (accel.py), in its operations (g_lens through its twin); the range checks
+    are the caller's (a in (0, 1), nz a lens bin).
+
+    Parameters: a, fK, nz: as W_mag's; Omega_m, cosmology.Omega_m; g_args, the tuple of redshift_spline.g_lens_args.
+    Returns: the magnification kernel.
+    """
+    return (1.5 * Omega_m * fK / a) * redshift_spline._g_lens_nb(a, nz, g_args)
+
+
+@accel.njit_inline
+def _W_gal_nb(a, ni, hoverh0, nz_args):
+    """Twin of W_gal for the Numba kernels (accel.py), in its operations (nz_lens_photoz through its twin); the range
+    checks are the caller's.
+
+    Parameters: a, ni, hoverh0: as W_gal's; nz_args, the tuple of redshift_spline.nz_lens_photoz_args.
+    Returns: the lens density per unit comoving distance.
+    """
+    z = 1. / a - 1
+    return redshift_spline._nz_lens_photoz_nb(z, ni, nz_args) * hoverh0
+
+
+@accel.njit_inline
+def _W_source_nb(a, ni, hoverh0, nz_args):
+    """Twin of W_source for the Numba kernels (accel.py), in its operations (nz_source_photoz through its twin); the
+    range checks are the caller's.
+
+    Parameters: a, ni, hoverh0: as W_source's; nz_args, the tuple of redshift_spline.nz_source_photoz_args.
+    Returns: the source density per unit comoving distance.
+    """
+    z = 1.0 / a - 1.0
+    return redshift_spline._nz_source_photoz_nb(z, ni, nz_args) * hoverh0
 
 
 # ---------------------------------------------------------------------------

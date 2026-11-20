@@ -11,9 +11,9 @@ With pycosmolike's `cosmolike_version` "dc1" (PYCOSMOLIKE_VERSION=dc1; `pycosmol
 growth factor and inputs are instead those of the June 2025 likelihoods (cocoa_roman_real 8a13be5 and
 cocoa_roman_fourier 407a35a, _cosmolike_prototype_base.py: initialize, set_cosmo_related, at accuracyboost 1),
 which differ between real and Fourier space: G at k = 0.0005/Mpc on the z_2D grid, normalized at its last node,
-and no separate cb spectrum (lnP_linear_cb = lnP_linear). The 2025 z_1D grid repeats z = 3.0, which today's
-interface refuses; the repeat is dropped. The 2025 runs used CAMB 1.5.9: "dc1" warns once if the CAMB imported
-is another version.
+and no separate cb spectrum (lnP_linear_cb = lnP_linear). The 2025 z_1D grid repeats z = 3.0, which the 2025
+code accepted and today's interface refuses; it is kept, and "dc1" accepts it as the 2025 code did. The 2025
+runs used CAMB 1.5.9: "dc1" warns once if the CAMB imported is another version.
 
 Usage: python camb_inputs.py <params.json> <out.npz> [kmax_boltzmann] [real|fourier]
 (the last argument matters only under "dc1"; default real)
@@ -71,7 +71,7 @@ def grids_dc1(space="real", accuracyboost=1.0):
     z2 = np.concatenate((z2, np.linspace(3.01, 10, max(10, int(0.15*nz2)))), axis=0)
     z2[0] = 0
     lk = np.linspace(-4.2, 2.0, nk)
-    return np.unique(z1), z2, lk  # unique: z = 3.0 appears twice in 2025's z_1D
+    return z1, z2, lk  # z = 3.0 appears twice in 2025's z_1D, kept (the module's docstring)
 
 
 def main(par_file, out_file, kmax_boltzmann=5.0, space="real"):

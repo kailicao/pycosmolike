@@ -27,11 +27,14 @@ BUILD = os.environ.get("PYCOSMOLIKE_BUILD", os.path.join(PROJECT, "build"))
 
 def start_sampler(path, every=0.2):
     """Sample the main thread's stack every `every` seconds; keep writing to `path` the counts of the
-    innermost pycosmolike function (with its caller), so that a slow run shows where its time goes."""
+    innermost pycosmolike function (with its caller), so that a slow run shows where its time goes; with
+    SAMPLE_LINES set, the innermost function's line too, so that the time inside a Numba kernel (its call's line)
+    is told apart from the Python around it."""
     import collections
     import threading
     main_id = threading.main_thread().ident
     counts = collections.Counter()
+    lines = bool(os.environ.get("SAMPLE_LINES"))
 
     def run():
         n = 0
@@ -42,13 +45,16 @@ def start_sampler(path, every=0.2):
             while frame is not None and len(names) < 2:
                 fn = frame.f_code.co_filename
                 if "pycosmolike" in fn and "/tests/" not in fn:
-                    names.append(f"{os.path.basename(fn)}:{frame.f_code.co_name}")
+                    name = f"{os.path.basename(fn)}:{frame.f_code.co_name}"
+                    if lines and not names:  # the innermost function's line: a kernel's call shows as its line
+                        name += f":{frame.f_lineno}"
+                    names.append(name)
                 frame = frame.f_back
             counts[" <- ".join(names) or "(outside pycosmolike)"] += 1
             n += 1
             if n % 50 == 0:
                 with open(path, "w") as out:
-                    for k, v in counts.most_common(40):
+                    for k, v in counts.most_common(80 if lines else 40):
                         out.write(f"{v*every:9.1f} s  {k}\n")
     threading.Thread(target=run, daemon=True).start()
 

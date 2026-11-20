@@ -15,7 +15,7 @@ import math
 
 import numpy as np
 
-from pycosmolike.legacy import log, simde
+from pycosmolike.legacy import accel, log, simde
 from pycosmolike.legacy.cosmolike import basics, cosmo2D, redshift_spline, structs
 
 
@@ -73,6 +73,11 @@ def legendre_sums_filtered(NSIZE: int, ntheta: int, lmin: int, lmax: int, Pl: np
     Returns:
       nothing
     """
+    if accel.USE_NUMBA:  # the Numba kernel of the loops below (accel.py)
+        _legendre_sums_filtered_nb(NSIZE, ntheta, lmin, lmax, accel.rows_2d(Pl, ntheta, lmax), filter,
+                                   accel.rows_2d(Cl, NSIZE, lmax), w_vec)
+        return
+
     # nz and i are the first spectrum and the first theta bin of the group,
     # which covers spectra nz .. nz+3 and theta bins i .. i+3
     # OpenMP: parallel for collapse(2) over (nz, i), schedule(static) (C line 67)
@@ -147,6 +152,38 @@ def legendre_sums_filtered(NSIZE: int, ntheta: int, lmin: int, lmax: int, Pl: np
                 for b in range(4):
                     if nz + a < NSIZE and i + b < ntheta:
                         w_vec[(nz + a)*ntheta + (i + b)] = sum_[a][b]
+
+
+@accel.njit
+def _legendre_sums_filtered_nb(NSIZE, ntheta, lmin, lmax, Pl, filter, Cl, w_vec):
+    """Numba kernel of legendre_sums_filtered: the same groups of four spectra by four theta bins, each of the
+    sixteen sums over l in increasing l of (Pl[i][l]*filter[l])*Cl[nz][l], as the plain loop adds them.
+
+    Parameters: NSIZE, ntheta, lmin, lmax: as legendre_sums_filtered's; Pl [ntheta][>=lmax]; filter [>=lmax];
+        Cl [NSIZE][>=lmax]; w_vec [NSIZE*ntheta], written.
+    Returns: nothing.
+    """
+    s = np.empty((4, 4))
+    for nz in range(0, NSIZE, 4):
+        for i in range(0, ntheta, 4):
+            nzs = (nz, min(nz + 1, NSIZE - 1), min(nz + 2, NSIZE - 1), min(nz + 3, NSIZE - 1))
+            iis = (i, min(i + 1, ntheta - 1), min(i + 2, ntheta - 1), min(i + 3, ntheta - 1))
+            for a in range(4):
+                for b in range(4):
+                    s[a, b] = 0.0
+            for l in range(lmin, lmax):  # noqa: E741
+                cf = filter[l]
+                pf0 = Pl[iis[0], l]*cf; pf1 = Pl[iis[1], l]*cf; pf2 = Pl[iis[2], l]*cf; pf3 = Pl[iis[3], l]*cf
+                for a in range(4):
+                    c = Cl[nzs[a], l]
+                    s[a, 0] += pf0*c
+                    s[a, 1] += pf1*c
+                    s[a, 2] += pf2*c
+                    s[a, 3] += pf3*c
+            for a in range(4):
+                for b in range(4):
+                    if nz + a < NSIZE and i + b < ntheta:
+                        w_vec[(nz + a)*ntheta + (i + b)] = s[a, b]
 
 
 # ---------------------------------------------------------------------------
@@ -1623,13 +1660,16 @@ def dlnxi_dlnk_pm_tomo_nointerp(k: float) -> np.ndarray:
             xmin[i] = r.xmin
             xmax[i] = r.xmax
         # OpenMP: parallel for collapse(2) over (i, l), schedule(static) (C line 1525)
-        for i in range(structs.Ntable.Ntheta):
-            for l in range(structs.Ntable.LMAX + 1):
-                r = basics.set_bin_average(i, l)
-                Pmin[i][l] = r.Pmin
-                Pmax[i][l] = r.Pmax
-                dPmin[i][l] = r.dPmin
-                dPmax[i][l] = r.dPmax
+        if accel.USE_NUMBA:  # the same values, copied from set_bin_average's table (built by the calls above)
+            basics._set_bin_average_rows(structs.Ntable.Ntheta, structs.Ntable.LMAX, Pmin, Pmax, dPmin, dPmax)
+        else:
+            for i in range(structs.Ntable.Ntheta):
+                for l in range(structs.Ntable.LMAX + 1):
+                    r = basics.set_bin_average(i, l)
+                    Pmin[i][l] = r.Pmin
+                    Pmax[i][l] = r.Pmax
+                    dPmin[i][l] = r.dPmin
+                    dPmax[i][l] = r.dPmax
         # The rows below lmin (C lines 1535-1540).
         for i in range(structs.Ntable.Ntheta):
             for l in range(lmin):
@@ -1651,27 +1691,31 @@ def dlnxi_dlnk_pm_tomo_nointerp(k: float) -> np.ndarray:
         # to the kernels xi_pm_tomo sums against - see the derivation
         # block inside xi_pm_tomo (cosmo2D.c).
         # OpenMP: parallel for collapse(2) over (i, l), schedule(static) (C lines 1556-1579)
-        for i in range(structs.Ntable.Ntheta):
-            for l in range(lmin, structs.Ntable.LMAX):
-                Glpm[0][i][l] = (2.*l+1)/(2.*math.pi*l*l*(l+1)*(l+1))*(
-                    -l*(l-1.)/2*(l+2./(2*l+1)) * (Pmin[i][l-1]-Pmax[i][l-1])
-                    - l*(l-1.)*(2.-l)/2 * (xmin[i]*Pmin[i][l]-xmax[i]*Pmax[i][l])
-                    + l*(l-1.)/(2.*l+1) * (Pmin[i][l+1]-Pmax[i][l+1])
-                    + (4-l)*(dPmin[i][l]-dPmax[i][l])
-                    + (l+2)*(xmin[i]*dPmin[i][l-1] - xmax[i]*dPmax[i][l-1] - Pmin[i][l-1] + Pmax[i][l-1])
-                    + 2*(l-1)*(xmin[i]*dPmin[i][l] - xmax[i]*dPmax[i][l] - Pmin[i][l] + Pmax[i][l])
-                    - 2*(l+2)*(dPmin[i][l-1]-dPmax[i][l-1])
-                )/(xmin[i]-xmax[i])
+        if accel.USE_NUMBA:  # xi_pm_tomo's Numba kernel of the same loop (cosmo2D.py, the same expressions)
+            cosmo2D._xi_pm_tomo_kernels_nb(structs.Ntable.Ntheta, lmin, structs.Ntable.LMAX, xmin, xmax, Pmin, Pmax,
+                                           dPmin, dPmax, Glpm[0], Glpm[1])
+        else:
+            for i in range(structs.Ntable.Ntheta):
+                for l in range(lmin, structs.Ntable.LMAX):
+                    Glpm[0][i][l] = (2.*l+1)/(2.*math.pi*l*l*(l+1)*(l+1))*(
+                        -l*(l-1.)/2*(l+2./(2*l+1)) * (Pmin[i][l-1]-Pmax[i][l-1])
+                        - l*(l-1.)*(2.-l)/2 * (xmin[i]*Pmin[i][l]-xmax[i]*Pmax[i][l])
+                        + l*(l-1.)/(2.*l+1) * (Pmin[i][l+1]-Pmax[i][l+1])
+                        + (4-l)*(dPmin[i][l]-dPmax[i][l])
+                        + (l+2)*(xmin[i]*dPmin[i][l-1] - xmax[i]*dPmax[i][l-1] - Pmin[i][l-1] + Pmax[i][l-1])
+                        + 2*(l-1)*(xmin[i]*dPmin[i][l] - xmax[i]*dPmax[i][l] - Pmin[i][l] + Pmax[i][l])
+                        - 2*(l+2)*(dPmin[i][l-1]-dPmax[i][l-1])
+                    )/(xmin[i]-xmax[i])
 
-                Glpm[1][i][l] = (2.*l+1)/(2.*math.pi*l*l*(l+1)*(l+1))*(
-                    -l*(l-1.)/2*(l+2./(2*l+1)) * (Pmin[i][l-1]-Pmax[i][l-1])
-                    - l*(l-1.)*(2.-l)/2 * (xmin[i]*Pmin[i][l]-xmax[i]*Pmax[i][l])
-                    + l*(l-1.)/(2.*l+1) * (Pmin[i][l+1]-Pmax[i][l+1])
-                    + (4-l)*(dPmin[i][l]-dPmax[i][l])
-                    + (l+2)*(xmin[i]*dPmin[i][l-1] - xmax[i]*dPmax[i][l-1] - Pmin[i][l-1] + Pmax[i][l-1])
-                    - 2*(l-1)*(xmin[i]*dPmin[i][l] - xmax[i]*dPmax[i][l] - Pmin[i][l] + Pmax[i][l])
-                    + 2*(l+2)*(dPmin[i][l-1]-dPmax[i][l-1])
-                )/(xmin[i]-xmax[i])
+                    Glpm[1][i][l] = (2.*l+1)/(2.*math.pi*l*l*(l+1)*(l+1))*(
+                        -l*(l-1.)/2*(l+2./(2*l+1)) * (Pmin[i][l-1]-Pmax[i][l-1])
+                        - l*(l-1.)*(2.-l)/2 * (xmin[i]*Pmin[i][l]-xmax[i]*Pmax[i][l])
+                        + l*(l-1.)/(2.*l+1) * (Pmin[i][l+1]-Pmax[i][l+1])
+                        + (4-l)*(dPmin[i][l]-dPmax[i][l])
+                        + (l+2)*(xmin[i]*dPmin[i][l-1] - xmax[i]*dPmax[i][l-1] - Pmin[i][l-1] + Pmax[i][l-1])
+                        - 2*(l-1)*(xmin[i]*dPmin[i][l] - xmax[i]*dPmax[i][l] - Pmin[i][l] + Pmax[i][l])
+                        + 2*(l+2)*(dPmin[i][l-1]-dPmax[i][l-1])
+                    )/(xmin[i]-xmax[i])
         # free(P): nothing in Python (C line 1580)
         P = None
 

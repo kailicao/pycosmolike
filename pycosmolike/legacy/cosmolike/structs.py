@@ -815,6 +815,15 @@ def reset_Ntable_struct() -> None:
     Ntable.N_k_nlin = 512  # N_k_nlin
     Ntable.N_ell[NODES_DENSE] = 512  # N_ell
     Ntable.N_ell[NODES_COARSE] = 192  # ss/gs table coarse grid; 0 = exact N_ell
+    # Not in the C: settings.cosmolike_version "dc1" restores the June 2025 table sizes, 300 scale factors and 350 ell
+    # nodes, every ell node exact (core dad0eed, "Squash merge with dev - version 4.0," Aug 25, 2025, made them 225
+    # and 300; 279910e, "Cosmo2d 50% faster on 3x2pt," May 9, 2026, 256 and 512; a3d19e2, Sep 28, 2026, added the
+    # coarse ss/gs grid).
+    from pycosmolike import settings
+    if settings.is_dc1():
+        Ntable.N_a = 300
+        Ntable.N_ell[NODES_DENSE] = 350
+        Ntable.N_ell[NODES_COARSE] = 0
 
     # Ntheta and the sigma^2(M) nodes (C lines 261-269).
     # Ntheta: number of real-space angular bins (init_binning_real_space sets it); cosmo2D.c's real-space projections

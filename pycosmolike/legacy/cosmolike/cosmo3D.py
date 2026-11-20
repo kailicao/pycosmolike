@@ -40,6 +40,7 @@ import math
 
 import numpy as np
 
+from pycosmolike import settings
 from pycosmolike.legacy import accel, fftw, gsl, log, omp
 from pycosmolike.legacy.cosmolike import basics, baryons, halo, structs
 
@@ -110,6 +111,57 @@ def piecewise_index(q: float, nseg: int, start: np.ndarray, len: np.ndarray, xmi
     if j < 0:             j = 0
     if j > n_total - 2:   j = n_total - 2
     return j
+
+
+@accel.njit_inline
+def _piecewise_index_nb(q, nseg, start, xmin, inv_dx, n_total):
+    """Twin of piecewise_index for the Numba kernels (accel.py), in its operations: the same bracket.
+
+    Parameters: as piecewise_index's, without len (not read). Returns: the bracket j.
+    """
+    s = 0
+    while s < nseg - 1 and q >= xmin[s+1]:
+        s += 1
+    j = int(start[s]) + int((q - xmin[s]) * inv_dx[s])
+    if j < 0:
+        j = 0
+    if j > n_total - 2:
+        j = n_total - 2
+    return j
+
+
+def bisect_index(x: np.ndarray, n: int, q: float) -> int:
+    """Not in 3ab49b0: the June 2025 code's bracket lookup of chi_all and a_chi, used under cosmolike_version "dc1".
+
+    Translates: cosmolike/cosmo3D.c#chi_all, the bisection (CoCoA aa1530b2)
+
+    x: the grid (non-decreasing; a repeated node allowed), length n; q: the query value.
+    Returns the bracket j of "ihi = mid if x[mid] > q, else ilo = mid": the last j <= n-2 with x[j] <= q (0 below
+    x[0], n-2 at or above x[n-1]), so that a repeated node x[j] = x[j+1] is never a bracket.
+    """
+    ilo = 0
+    ihi = n - 1
+    while ihi > ilo + 1:
+        ll = (ihi + ilo)//2
+        if x[ll] > q:
+            ihi = ll
+        else:
+            ilo = ll
+    return ilo
+
+
+@accel.njit_inline
+def _bisect_index_nb(x, n, q):
+    """Twin of bisect_index for the Numba kernels (accel.py), in its operations: the same bracket."""
+    ilo = 0
+    ihi = n - 1
+    while ihi > ilo + 1:
+        ll = (ihi + ilo)//2
+        if x[ll] > q:
+            ihi = ll
+        else:
+            ilo = ll
+    return ilo
 
 
 # ----------------------------------------------------------------------------
@@ -195,13 +247,18 @@ def chi_all(a: float) -> chis:
 
     # Direct-index lookup on the piecewise-uniform z grid (cosmology.chi_z_*
     # metadata, populated by whichever function fills cosmology.chi) (C lines 193-201).
-    j = piecewise_index(z,
-                        structs.cosmology.chi_z_nseg,
-                        structs.cosmology.chi_z_seg_start,
-                        structs.cosmology.chi_z_seg_len,
-                        structs.cosmology.chi_z_seg_xmin,
-                        structs.cosmology.chi_z_seg_inv_dx,
-                        structs.cosmology.chi_nz)
+    if settings.is_dc1():
+        # Not in 3ab49b0: the June 2025 code's bisection, which accepts the repeated node z = 3.0 of the 2025
+        # likelihoods' grid (set_distances); away from the table's last interval it reads the same nodes as below.
+        j = bisect_index(structs.cosmology.chi[0], structs.cosmology.chi_nz, z)
+    else:
+        j = piecewise_index(z,
+                            structs.cosmology.chi_z_nseg,
+                            structs.cosmology.chi_z_seg_start,
+                            structs.cosmology.chi_z_seg_len,
+                            structs.cosmology.chi_z_seg_xmin,
+                            structs.cosmology.chi_z_seg_inv_dx,
+                            structs.cosmology.chi_nz)
 
     # Pre-load the grid points and chi values used by both the chi(z)
     # interpolation and the dchi/dz finite-difference derivative.
@@ -242,6 +299,57 @@ def chi_all(a: float) -> chis:
     result.chi    = chi_interp / structs.cosmology.coverH0
     result.dchida = dchidz / structs.cosmology.coverH0 / (a * a)
     return result
+
+
+@accel.njit_inline
+def _chi_all_nb(a, args):
+    """Twin of chi_all for the Numba kernels (accel.py), in its operations.
+
+    Parameters: a; args, the tuple of chi_args (the distance table cosmology.chi [2][chi_nz], the cosmology.chi_z_*
+        grid metadata, chi_nz, coverH0, and dc1, true under cosmolike_version "dc1"). Returns: (chi, dchida), as
+        chi_all's fields.
+    """
+    chi_tab, nseg, seg_start, seg_xmin, seg_inv_dx, chi_nz, coverH0, dc1 = args
+    z = 1.0/a - 1.0
+    if dc1:
+        j = _bisect_index_nb(chi_tab[0], chi_nz, z)
+    else:
+        j = _piecewise_index_nb(z, nseg, seg_start, seg_xmin, seg_inv_dx, chi_nz)
+    jc = chi_nz - 3 if (j > chi_nz - 3) else j
+    zjm1 = chi_tab[0, jc-1] if (jc > 0) else 0.0
+    zj = chi_tab[0, jc]
+    zj1 = chi_tab[0, jc+1]
+    zj2 = chi_tab[0, jc+2]
+    cjm1 = chi_tab[1, jc-1] if (jc > 0) else 0.0
+    cj = chi_tab[1, jc]
+    cj1 = chi_tab[1, jc+1]
+    cj2 = chi_tab[1, jc+2]
+    dy = (z - zj) / (zj1 - zj)
+    chi_interp = cj + dy * (cj1 - cj)
+    up = (cj2 - cj) / (zj2 - zj)
+    down = ((cj1 - cjm1) / (zj1 - zjm1)
+            if (jc > 0) else
+            (cj1 - cj) / (zj1 - zj))
+    dchidz = down + dy * (up - down)
+    return chi_interp / coverH0, dchidz / coverH0 / (a * a)
+
+
+@accel.njit_inline
+def _hoverh0_nb(a, args):
+    """Twin of hoverh0 (1/dchi_dz(a), dchi_dz(a) = a^2 dchi_da(a)) for the Numba kernels, in its operations.
+
+    Parameters: as _chi_all_nb's. Returns: H(a)/H0.
+    """
+    dchida = _chi_all_nb(a, args)[1]
+    return 1.0/((a*a)*dchida)
+
+
+def chi_args() -> tuple:
+    """Not in the C: the arguments of _chi_all_nb and _hoverh0_nb (the tuple args), from the current cosmology (the
+    distance table and its grid metadata), for the Numba kernels."""
+    c = structs.cosmology
+    return (c.chi, c.chi_z_nseg, c.chi_z_seg_start, c.chi_z_seg_xmin, c.chi_z_seg_inv_dx, c.chi_nz, c.coverH0,
+            settings.is_dc1())
 
 
 # ---------------------------------------------------------------------------
@@ -399,7 +507,11 @@ def a_chi(io_chi: float) -> float:
     x = structs.cosmology.chi[1]
     nz = structs.cosmology.chi_nz
     j = 0
-    if chi >= x[0] and chi < x[nz-1]:  # false for NaN
+    if settings.is_dc1():
+        # Not in 3ab49b0: the June 2025 code's bisection (no bucket index under "dc1"; set_distances). The same
+        # bracket, a repeated node never one.
+        j = bisect_index(x, nz, chi)
+    elif chi >= x[0] and chi < x[nz-1]:  # false for NaN
         b = int((chi - structs.cosmology.chi_bucket_min)*
                 structs.cosmology.chi_bucket_inv_dx)
         if b > structs.cosmology.chi_nbucket - 1:
@@ -504,6 +616,44 @@ def norm_growfac(a: float, normalize_z0: bool) -> float:
     return (G*a)/growfact1 if normalize_z0 else G*a
 
 
+@accel.njit_inline
+def _a_chi_nb(io_chi, args):
+    """Twin of a_chi for the Numba kernels (accel.py), in its operations: the same bracket, the same interpolation.
+
+    Parameters: io_chi; args, the tuple of a_chi_args (cosmology.chi [2][chi_nz], chi_nz, coverH0, the
+        cosmology.chi_bucket* index, and dc1, true under cosmolike_version "dc1"). Returns: a.
+    """
+    chi_tab, chi_nz, coverH0, bucket, bucket_min, bucket_inv_dx, nbucket, dc1 = args
+    chi = io_chi*coverH0
+    nz = chi_nz
+    j = 0
+    if dc1:
+        j = _bisect_index_nb(chi_tab[1], nz, chi)
+    elif chi >= chi_tab[1, 0] and chi < chi_tab[1, nz-1]:
+        b = int((chi - bucket_min)*bucket_inv_dx)
+        if b > nbucket - 1:
+            b = nbucket - 1
+        j = int(bucket[b])
+        while j > 0 and chi_tab[1, j] > chi:
+            j -= 1
+        while j < nz-2 and chi_tab[1, j+1] <= chi:
+            j += 1
+    else:
+        j = 0 if (chi < chi_tab[1, 0]) else nz-2
+    dy = ((chi - chi_tab[1, j]) /
+          (chi_tab[1, j+1] - chi_tab[1, j]))
+    z = chi_tab[0, j] + dy*(chi_tab[0, j+1]-chi_tab[0, j])
+    return 1.0/(1.0+z)
+
+
+def a_chi_args() -> tuple:
+    """Not in the C: the arguments of _a_chi_nb (the tuple args), from the current cosmology, for the Numba kernels."""
+    c = structs.cosmology
+    bucket = c.chi_bucket if c.chi_bucket is not None else np.zeros(1, dtype=np.int32)  # none under "dc1"
+    return (c.chi, c.chi_nz, c.coverH0, bucket, c.chi_bucket_min, c.chi_bucket_inv_dx, c.chi_nbucket,
+            settings.is_dc1())
+
+
 # ---------------------------------------------------------------------------
 # Logarithmic growth rate f(z) = dlnD/dlna for D = G*a (note the argument
 # is z, not a), by linear interpolation of row 2 of the cosmology.G table:
@@ -542,6 +692,29 @@ def f_growth(z: float) -> float:
 
     dy = (z - zj) / (zj1 - zj)
     return fj + dy * (fj1 - fj)
+
+
+@accel.njit_inline
+def _f_growth_nb(z, args):
+    """Twin of f_growth for the Numba kernels (accel.py), in its operations.
+
+    Parameters: z; args, the tuple of f_growth_args (cosmology.G [3][G_nz], the cosmology.G_z_* grid metadata,
+        G_nz). Returns: f(z).
+    """
+    G, nseg, seg_start, seg_xmin, seg_inv_dx, G_nz = args
+    j = _piecewise_index_nb(z, nseg, seg_start, seg_xmin, seg_inv_dx, G_nz)
+    zj = G[0, j]
+    zj1 = G[0, j+1]
+    fj = G[2, j]
+    fj1 = G[2, j+1]
+    dy = (z - zj) / (zj1 - zj)
+    return fj + dy * (fj1 - fj)
+
+
+def f_growth_args() -> tuple:
+    """Not in the C: the arguments of _f_growth_nb (the tuple args), from the current cosmology, for the kernels."""
+    c = structs.cosmology
+    return (c.G, c.G_z_nseg, c.G_z_seg_start, c.G_z_seg_xmin, c.G_z_seg_inv_dx, c.G_nz)
 
 
 # ---------------------------------------------------------------------------
@@ -607,6 +780,34 @@ def norm_growfac_all(a: float, normalize_z0: bool) -> growths:
 # D(a) normalized to D(1) = 1 and f(a) in one lookup: shorthand for
 # norm_growfac_all(a, true).
 # ---------------------------------------------------------------------------
+@accel.njit_inline
+def _norm_growfac_all_nb(a, normalize_z0, args):
+    """Twin of norm_growfac_all for the Numba kernels (accel.py), in its operations.
+
+    Parameters: a, normalize_z0: as norm_growfac_all's; args, the tuple of f_growth_args (cosmology.G [3][G_nz] and
+        its grid metadata). Returns: (D, f), as the growths' fields.
+    """
+    G, nseg, seg_start, seg_xmin, seg_inv_dx, G_nz = args
+    z = 0.0
+    j = 0
+    dy = ((z - G[0, j]) /
+          (G[0, j+1] - G[0, j]))
+    growfact1 = G[1, j] + dy * (G[1, j+1] - G[1, j])
+    z = 1.0/a - 1.0
+    j = _piecewise_index_nb(z, nseg, seg_start, seg_xmin, seg_inv_dx, G_nz)
+    zj = G[0, j]
+    zj1 = G[0, j+1]
+    Gj = G[1, j]
+    Gj1 = G[1, j+1]
+    fj = G[2, j]
+    fj1 = G[2, j+1]
+    dy = (z - zj) / (zj1 - zj)
+    Gz = Gj + dy * (Gj1 - Gj)
+    f = fj + dy * (fj1 - fj)
+    D = (Gz*a)/growfact1 if normalize_z0 else (Gz*a)
+    return D, f
+
+
 def growfac_all(a: float) -> growths:
     """D(a) with D(1) = 1, and f(a), in one lookup: norm_growfac_all(a, True).
 
@@ -699,6 +900,42 @@ def p_lin(k: float, a: float) -> float:
     # (Mpc/h)^3 -> (c/H0)^3 units: divide by coverH0^3, with coverH0 =
     # c/H0 = 2997.92458 Mpc/h (C lines 698-700).
     return math.exp(out_lnP) / (structs.cosmology.coverH0 * structs.cosmology.coverH0 * structs.cosmology.coverH0)
+
+
+@accel.njit_inline
+def _p_lin_nb(k, a, args):
+    """Twin of p_lin for the Numba kernels (accel.py), in its operations.
+
+    Parameters: k, a; args, the tuple of p_lin_args (cosmology.lnPL and its grid metadata, coverH0).
+    Returns: P_lin(k, a) in (c/H0)^3 units.
+    """
+    lnPL, nk, nz, log10k_min, log10k_inv_dx, nseg, seg_start, seg_xmin, seg_inv_dx, coverH0 = args
+    log10k = math.log10(k / coverH0)
+    z = 1.0 / a - 1.0
+    i = int((log10k - log10k_min) * log10k_inv_dx)
+    if i < 0:
+        i = 0
+    if i > nk - 2:
+        i = nk - 2
+    j = _piecewise_index_nb(z, nseg, seg_start, seg_xmin, seg_inv_dx, nz)
+    xi = lnPL[i, nz]
+    xi1 = lnPL[i+1, nz]
+    zj = lnPL[nk, j]
+    zj1 = lnPL[nk, j+1]
+    dx = (log10k - xi) / (xi1 - xi)
+    dy = (z - zj) / (zj1 - zj)
+    out_lnP = ((1-dx)*(1-dy) * lnPL[i, j]
+               + (1-dx)*dy * lnPL[i, j+1]
+               + dx*(1-dy) * lnPL[i+1, j]
+               + dx*dy * lnPL[i+1, j+1])
+    return math.exp(out_lnP) / (coverH0 * coverH0 * coverH0)
+
+
+def p_lin_args() -> tuple:
+    """Not in the C: the arguments of _p_lin_nb (the tuple args), from the current cosmology, for the kernels."""
+    c = structs.cosmology
+    return (c.lnPL, c.lnPL_nk, c.lnPL_nz, c.lnPL_log10k_min, c.lnPL_log10k_inv_dx, c.lnPL_z_nseg,
+            c.lnPL_z_seg_start, c.lnPL_z_seg_xmin, c.lnPL_z_seg_inv_dx, c.coverH0)
 
 
 # ---------------------------------------------------------------------------
@@ -1010,6 +1247,56 @@ def p_nonlin_at_a(a: float, k: np.ndarray, n: int, out: np.ndarray) -> None:
 # then only read the latch.
 # ---------------------------------------------------------------------------
 # The run-mode latch, a file-level static (C line 976).
+@accel.njit_inline
+def _p_zcell_nb(a, args):
+    """The z half of p_lin_at_a's and p_nonlin_at_a's read (the z cell j and its fraction dy at scale factor a), for
+    the Numba kernels (accel.py), in their operations. Parameters: a; args, the tuple of p_at_a_args. Returns:
+    (j, dy)."""
+    table, nk, nz, log10k_min, inv_dx, coverH0, nseg, seg_start, seg_xmin, seg_inv_dx = args
+    z = 1.0 / a - 1.0
+    j = _piecewise_index_nb(z, nseg, seg_start, seg_xmin, seg_inv_dx, nz)
+    zj = table[nk, j]
+    zj1 = table[nk, j+1]
+    dy = (z - zj) / (zj1 - zj)
+    return j, dy
+
+
+@accel.njit_inline
+def _p_read_nb(k, j, dy, args):
+    """One element of _p_at_a_nb's loop (the bilinear read of ln P at wavenumber k in the z cell j, dy), for the Numba
+    kernels, in its operations. Parameters: k; j, dy: from _p_zcell_nb; args, the tuple of p_at_a_args. Returns:
+    P(k, a) in (c/H0)^3 units."""
+    table, nk, nz, log10k_min, inv_dx, coverH0, nseg, seg_start, seg_xmin, seg_inv_dx = args
+    log10k = math.log10(k / coverH0)
+    i = int((log10k - log10k_min) * inv_dx)
+    if i < 0:
+        i = 0
+    if i > nk - 2:
+        i = nk - 2
+    xi = table[i, nz]
+    xi1 = table[i+1, nz]
+    dx = (log10k - xi) / (xi1 - xi)
+    out_lnP = ((1-dx)*(1-dy) * table[i, j]
+               + (1-dx)*dy * table[i, j+1]
+               + dx*(1-dy) * table[i+1, j]
+               + dx*dy * table[i+1, j+1])
+    return math.exp(out_lnP) / (coverH0 * coverH0 * coverH0)
+
+
+def p_at_a_args(linear: bool) -> tuple | None:
+    """Not in the C: the arguments of _p_zcell_nb and _p_read_nb (the tuple args) for p_lin_at_a (linear) or
+    p_nonlin_at_a, from the current cosmology; None for p_nonlin_at_a with the baryonic ratio on, which has no
+    twin."""
+    c = structs.cosmology
+    if linear:
+        return (c.lnPL, int(c.lnPL_nk), int(c.lnPL_nz), c.lnPL_log10k_min, c.lnPL_log10k_inv_dx, c.coverH0,
+                c.lnPL_z_nseg, c.lnPL_z_seg_start, c.lnPL_z_seg_xmin, c.lnPL_z_seg_inv_dx)
+    if baryons.bary.is_Pk_bary == 1:
+        return None
+    return (c.lnP, int(c.lnP_nk), int(c.lnP_nz), c.lnP_log10k_min, c.lnP_log10k_inv_dx, c.coverH0,
+            c.lnP_z_nseg, c.lnP_z_seg_start, c.lnP_z_seg_xmin, c.lnP_z_seg_inv_dx)
+
+
 pdelta_type = -1
 
 
@@ -1791,6 +2078,20 @@ def sigma2_fields_build() -> None:
             if field == halo.HALO_FIELD_CB:
                 power = structs.cosmology.lnPL_cb
 
+            if accel.USE_NUMBA:  # the loops of 3a-3d below in three Numba kernels (accel.py), the FFTs in between
+                _sigma2_fields_input_nb(power, nk, lower, fraction_z, first, ninput, lnkin, dlnk, bias, input)
+                fftw.fftw_execute_dft_r2c(sigma_fields_.plan_forward, input, forward)
+                for derivative_order in range(2):
+                    _sigma2_fields_product_nb(forward, sigma_fields_.kernel[2*field+derivative_order], nfft//2 + 1,
+                                              product)
+                    fftw.fftw_execute_dft_c2r(sigma_fields_.plan_inverse, product,
+                                              radial if derivative_order == 0 else derivative)
+                if not _sigma2_fields_rows_nb(radial, derivative, nradial, lnR0[field], dlnk, nfft, bias, a, padding,
+                                              nmass, sigma_fields_.dlnm, coeff, scratch, variance, slope):
+                    log.log_fatal("sigma2_field: nonpositive FFTLog variance at field=%d a=%g", field, a)
+                    raise SystemExit(1)
+                continue
+
             # Each extended k node is an integer step from the supplied grid.
             # Use its two neighboring k nodes, or the first/last pair outside
             # the input range. Continuing lnP linearly in lnk is a power-law
@@ -1898,6 +2199,87 @@ def sigma2_fields_build() -> None:
     # Publish the cache tags only after every parallel row is complete (C lines 1927-1929).
     sigma_fields_.cosmology_tag = structs.cosmology.random
     sigma_fields_.ntable_tag = structs.Ntable.random
+
+
+_sigma2_spline_coeffs_nb = accel.njit_inline(sigma2_spline_coeffs)
+
+
+@accel.njit
+def _sigma2_fields_input_nb(power, nk, lower, fraction_z, first, ninput, lnkin, dlnk, bias, input):
+    """Numba kernel of sigma2_fields_build's step 3a (the FFT input at one scale factor, zero-padded), in the plain
+    loop's operations.
+
+    Parameters: power, the ln P table [nk+1][nz+1]; nk, lower, fraction_z, first, ninput, lnkin, dlnk, bias: as
+        there; input [nfft], written.
+    Returns: nothing.
+    """
+    for node in range(ninput):
+        source = node+first
+        bracket = int(min(max(float(source), 0.0), float(nk-2)))
+        left = (power[bracket, lower]
+                + fraction_z*(power[bracket, lower+1]-power[bracket, lower]))
+        right = (power[bracket+1, lower]
+                 + fraction_z*(power[bracket+1, lower+1]-power[bracket+1, lower]))
+        lnP = left+(source-bracket)*(right-left)
+        lnk = lnkin+node*dlnk
+        input[node] = math.exp(lnP+(3.0-bias)*lnk)/(2.0*math.pi*math.pi)
+    for node in range(ninput, input.shape[0]):
+        input[node] = 0.0
+
+
+@accel.njit
+def _sigma2_fields_product_nb(forward, kernel, nmode, product):
+    """Numba kernel of sigma2_fields_build's product of the forward FFT and one Mellin kernel (step 3b), in the
+    plain loop's operations.
+
+    Parameters: forward, kernel [>=nmode][2] (real, imaginary); nmode = nfft/2+1; product [>=nmode][2], written.
+    Returns: nothing.
+    """
+    for mode in range(nmode):
+        real_kernel = kernel[mode, 0]
+        imag_kernel = kernel[mode, 1]
+        real_product = (forward[mode, 0]*real_kernel
+                        + forward[mode, 1]*imag_kernel)
+        imag_product = (forward[mode, 0]*imag_kernel
+                        - forward[mode, 1]*real_kernel)
+        product[mode, 0] = real_product
+        product[mode, 1] = imag_product
+
+
+@accel.njit
+def _sigma2_fields_rows_nb(radial, derivative, nradial, lnR0, dlnk, nfft, bias, a, padding, nmass, dlnm, coeff,
+                           scratch, variance, slope):
+    """Numba kernel of sigma2_fields_build's steps 3c-3d at one scale factor (normalization, the mass slope, and
+    the splines resampled at the mass nodes), with sigma2_spline_coeffs compiled in, in the plain loops' operations.
+
+    Parameters: radial, derivative [>=nradial], the inverse FFTs, overwritten; nradial, lnR0 (this field's), dlnk,
+        nfft, bias, a, padding, nmass, dlnm: as there; coeff, scratch [nradial], work; variance, slope [nmass],
+        written.
+    Returns: True, or False on a nonpositive variance (the plain loop's fatal error).
+    """
+    for node in range(nradial):
+        lnR = lnR0+node*dlnk
+        if not (radial[node] > 0.0):
+            return False
+        derivative[node] /= 6.0*radial[node]
+        radial[node] = math.log(radial[node]/nfft)-bias*lnR-2.0*math.log(a)
+    for quantity in range(2):
+        values = radial
+        output = variance
+        if quantity == 1:
+            values = derivative
+            output = slope
+        _sigma2_spline_coeffs_nb(values, nradial, dlnk, coeff, scratch)
+        for mass in range(nmass):
+            position = padding+mass*dlnm/(3.0*dlnk)
+            node = int(math.floor(position))
+            offset = (position-node)*dlnk
+            linear = ((values[node+1]-values[node])/dlnk
+                      - dlnk*(coeff[node+1]+2.0*coeff[node])/3.0)
+            cubic = (coeff[node+1]-coeff[node])/(3.0*dlnk)
+            output[mass] = values[node]+offset*(linear
+                                                + offset*(coeff[node]+offset*cubic))
+    return True
 
 
 # ---------------------------------------------------------------------------

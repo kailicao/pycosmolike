@@ -362,6 +362,35 @@ def _linear_power_logk_rows_cov_nb(lnPL, nk, nz, j, dy, log10k, total_shift, log
                                 * coverH0))
 
 
+@accel.njit_parallel
+def _tree_averages_logk_cov_nb(lnPL, nk, nz, j, dy, log10s, total_shift, log10k_min, inv_dx, coverH0, k0, k1, pk0,
+                               pk1, corner, weight, pair_block, nchunk, average):
+    """Parallel Numba kernel of tree_averages_logk_cov's loop over blocks of pair_block pairs: each block's power
+    rows (_linear_power_logk_rows_cov_nb) into its thread's buffer, then its averages (perturbation_cov's
+    _tree_averages_cov_nb), the blocks split into nchunk contiguous chunks spread over the threads (accel.threads),
+    each with one buffer. Each pair's values depend only on its own row, so they are the serial loop's on any number
+    of threads.
+
+    Parameters: lnPL, nk, nz, j, dy, total_shift, log10k_min, inv_dx, coverH0: as _linear_power_logk_rows_cov_nb's;
+        log10s [npair][nangle]; k0, k1, pk0, pk1 [npair], corner, weight [nangle]: as _tree_averages_cov_nb's;
+        pair_block; nchunk; average [3][npair], written.
+    Returns: nothing.
+    """
+    npair = log10s.shape[0]
+    nangle = log10s.shape[1]
+    nblock = (npair + pair_block - 1) // pair_block
+    for chunk in accel.prange(nchunk):
+        buffer = np.empty((pair_block, nangle))
+        for block in range(chunk*nblock//nchunk, (chunk+1)*nblock//nchunk):
+            start = block * pair_block
+            stop = min(start + pair_block, npair)
+            ps = buffer[:stop-start]
+            _linear_power_logk_rows_cov_nb(lnPL, nk, nz, j, dy, log10s[start:stop], total_shift, log10k_min, inv_dx,
+                                           coverH0, ps)
+            perturbation_cov._tree_averages_cov_nb(k0[start:stop], k1[start:stop], pk0[start:stop],
+                                                   pk1[start:stop], corner, weight, ps, average[:, start:stop])
+
+
 # ---------------------------------------------------------------------------
 # Tree-level averages fed by the log-domain reader, one block at a time.
 #
@@ -474,6 +503,32 @@ def tree_averages_logk_cov(npair: int, nangle: int, k: list | np.ndarray, pk: li
     # any block size).
     # (C lines 422-429)
     pair_block = 128
+
+    if accel.USE_NUMBA:  # one parallel Numba kernel over the blocks of pairs (accel.py), the z bracket as below
+        total_shift = shift - math.log10(structs.cosmology.coverH0)
+        z = 1.0 / a - 1.0
+        j = piecewise_index(z, structs.cosmology.lnPL_z_nseg,
+                            structs.cosmology.lnPL_z_seg_start,
+                            structs.cosmology.lnPL_z_seg_len,
+                            structs.cosmology.lnPL_z_seg_xmin,
+                            structs.cosmology.lnPL_z_seg_inv_dx,
+                            structs.cosmology.lnPL_nz)
+        zj = structs.cosmology.lnPL[structs.cosmology.lnPL_nk][j]
+        zj1 = structs.cosmology.lnPL[structs.cosmology.lnPL_nk][j+1]
+        dy = (z - zj) / (zj1 - zj)
+        out = np.empty((3, npair))
+        f64 = np.float64
+        _tree_averages_logk_cov_nb(structs.cosmology.lnPL, structs.cosmology.lnPL_nk, structs.cosmology.lnPL_nz, j, dy,
+                                   accel.rows_2d(log10s, npair, nangle), total_shift,
+                                   structs.cosmology.lnPL_log10k_min, structs.cosmology.lnPL_log10k_inv_dx,
+                                   structs.cosmology.coverH0, np.asarray(k[0][:npair], dtype=f64),
+                                   np.asarray(k[1][:npair], dtype=f64), np.asarray(pk[0][:npair], dtype=f64),
+                                   np.asarray(pk[1][:npair], dtype=f64), np.asarray(corner[:nangle], dtype=f64),
+                                   np.asarray(weight[:nangle], dtype=f64), pair_block, accel.threads(), out)
+        for role in range(3):
+            average[role][:npair] = out[role]
+        return
+
     ps_block = basics.malloc2d(pair_block, nangle)
 
     # (C lines 431-432)
@@ -555,6 +610,23 @@ def lensing_efficiency_cov(amin: float, nwindow: int, nlens: int, nfield: int) -
     """
     # (C line 507)
     da = (1.0-amin)/(nwindow-1)
+
+    if accel.USE_NUMBA:  # the Numba kernels of the loops below (accel.py), n(z) and chi through their twins
+        lens_args = redshift_spline.nz_lens_photoz_args()
+        source_args = redshift_spline.nz_source_photoz_args()
+        if lens_args is not None and source_args is not None:
+            distance = np.empty(nwindow)
+            density = np.empty((nfield, nwindow))
+            _lensing_efficiency_cov_density_nb(amin, da, nlens, cosmo3D.chi_args(), lens_args, source_args,
+                                               distance, density)
+            for field in range(nfield):
+                if density[field, nwindow-1] != 0.0:
+                    log.log_fatal("lensing_efficiency_cov needs n(z=0)=0; field %d "
+                                  "has density %g", field, density[field, nwindow-1])
+                    raise SystemExit(1)
+            efficiency = basics.malloc2d(nfield, nwindow)
+            _lensing_efficiency_cov_nb(distance, density, da, np.asarray(efficiency))
+            return efficiency
 
     # geometry[0][node] and geometry[1][node] hold a and chi(a) on the
     # uniform grid; they are shared across fields. Each efficiency row
@@ -1387,6 +1459,8 @@ def limber_spectra_cov(radial: radial_cov, nell: int, ell: np.ndarray, linear: i
     # next loop reuses its results across every catalog pairing.
     # (C lines 1272-1281)
     # OpenMP: parallel for over node, schedule(static) (C line 1282)
+    if accel.USE_NUMBA:  # ell+0.5 once, by NumPy's elementwise sums (the plain loop's values)
+        ell_half = np.asarray(ell[:nell], dtype=np.float64)+0.5
     for node in range(nnode):
         # (C lines 1284-1285)
         a = radial.geometry[0][node]
@@ -1402,8 +1476,11 @@ def limber_spectra_cov(radial: radial_cov, nell: int, ell: np.ndarray, linear: i
         # node, in (c/H0)^-1. All share one redshift bracket in the power
         # reader.
         # (C lines 1292-1297)
-        for index in range(nell):
-            k[index] = (ell[index]+0.5)/fk
+        if accel.USE_NUMBA:  # the same values by NumPy's elementwise arithmetic
+            k[:nell] = ell_half/fk
+        else:
+            for index in range(nell):
+                k[index] = (ell[index]+0.5)/fk
 
         # (C lines 1299-1313)
         if linear == 2:
@@ -1494,7 +1571,7 @@ def limber_spectra_cov(radial: radial_cov, nell: int, ell: np.ndarray, linear: i
     if accel.USE_NUMBA:
         # The Numba kernel of the same loop, the same operations in the same order (accel.py).
         out = np.empty((npair, nell))
-        _limber_spectra_cov_sum_nb(window, power[0], pairs, out)
+        _limber_spectra_cov_sum_nb(window, power[0], pairs, accel.threads(), out)
         for pair in range(npair):
             for index in range(nell):
                 spectra[pair][index] = out[pair, index]
@@ -1597,27 +1674,35 @@ def limber_spectra_cov(radial: radial_cov, nell: int, ell: np.ndarray, linear: i
     pairs = None
 
 
-@accel.njit
-def _limber_spectra_cov_sum_nb(window, measure, pairs, out):
+@accel.njit_parallel
+def _limber_spectra_cov_sum_nb(window, measure, pairs, nchunk, out):
     """Numba kernel of limber_spectra_cov's radial sums: out[p][index] = the sum over nodes, in order, of
     fma(window[index][A_p][node]*window[index][B_p][node], measure[node][index], total), the arithmetic of one lane
     of the C's two-lane SIMD loop (each pair's own total; one product, then one fused multiply-add per node).
 
+    At each multipole the npair sums advance together, one node at a time (each still its own chain, in node
+    order), so that the independent chains overlap in the processor's pipelines; the multipoles are split into
+    nchunk contiguous chunks spread over the threads (accel.prange), each chunk with its own array of totals.
+
     Parameters: window [nell][nfield][nnode]; measure [nnode][nell] (dchi P/f_K^2); pairs [2][npair] (int);
-        out [npair][nell], written.
+        nchunk; out [npair][nell], written.
     Returns: nothing.
     """
     nell = window.shape[0]
     nnode = window.shape[2]
     npair = pairs.shape[1]
-    for index in range(nell):
-        for pair in range(npair):
-            left = window[index, pairs[0, pair]]
-            right = window[index, pairs[1, pair]]
-            total = 0.0
+    for chunk in accel.prange(nchunk):
+        total = np.empty(npair)
+        for index in range(chunk*nell//nchunk, (chunk+1)*nell//nchunk):
+            for pair in range(npair):
+                total[pair] = 0.0
             for node in range(nnode):
-                total = accel.fma(left[node]*right[node], measure[node, index], total)
-            out[pair, index] = total
+                weight = measure[node, index]
+                for pair in range(npair):
+                    total[pair] = accel.fma(window[index, pairs[0, pair], node]*window[index, pairs[1, pair], node],
+                                            weight, total[pair])
+            for pair in range(npair):
+                out[pair, index] = total[pair]
 
 
 @accel.njit
@@ -1649,6 +1734,32 @@ def _limber_spectra_cov_window_nb(ell, node, measure_weight, fk, base, nlens, pk
                 window[index, field, node] = (shear
                                               * (base[1, field, node]
                                                  + base[2, field, node]))
+
+
+@accel.njit
+def _lensing_efficiency_cov_density_nb(amin, da, nlens, chi_args, lens_args, source_args, distance, density):
+    """Numba kernel of lensing_efficiency_cov's grid and n(z) loops: chi(a) on the uniform-a grid (0 at a = 1) and
+    n(z)/a^2 of every field, with chi, nz_lens_photoz, and nz_source_photoz through their twins, in the plain loops'
+    operations (the midpoint path of the photo-z functions).
+
+    Parameters: amin, da, nlens: as lensing_efficiency_cov's; chi_args, lens_args, source_args: the twins'
+        arguments; distance [nwindow] and density [nfield][nwindow], written.
+    Returns: nothing.
+    """
+    nfield = density.shape[0]
+    nwindow = density.shape[1]
+    for node in range(nwindow):
+        a = 1.0 if node == nwindow-1 else amin+node*da
+        distance[node] = cosmo3D._chi_all_nb(a, chi_args)[0]
+    distance[nwindow-1] = 0.0
+    for field in range(nfield):
+        for node in range(nwindow):
+            a = 1.0 if node == nwindow-1 else amin+node*da
+            z = 1.0/a-1.0
+            if field < nlens:
+                density[field, node] = redshift_spline._nz_lens_photoz_nb(z, field, lens_args)/(a*a)
+            else:
+                density[field, node] = redshift_spline._nz_source_photoz_nb(z, field-nlens, source_args)/(a*a)
 
 
 @accel.njit

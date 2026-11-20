@@ -1085,11 +1085,17 @@ def covariance_tree_averages_logk(k: np.ndarray, pk: np.ndarray, corner: np.ndar
                             "covariance_tree_averages_logk")
         raise SystemExit(1)
     # Positive K and Q (C lines 920-926).
-    for point in range(k.size):
-        if k.reshape(-1)[point] <= 0.0:
+    if accel.USE_NUMBA:  # the same test by NumPy
+        if np.any(k <= 0.0):
             log.spdlog_critical("{}: tree wavenumbers must be positive",
                                 "covariance_tree_averages_logk")
             raise SystemExit(1)
+    else:
+        for point in range(k.size):
+            if k.reshape(-1)[point] <= 0.0:
+                log.spdlog_critical("{}: tree wavenumbers must be positive",
+                                    "covariance_tree_averages_logk")
+                raise SystemExit(1)
     # The angular rule (C lines 927-942).
     normalization = 0.0
     for node in range(corner.size):
@@ -1109,7 +1115,8 @@ def covariance_tree_averages_logk(k: np.ndarray, pk: np.ndarray, corner: np.ndar
     output = np.empty((3, k.shape[1]))
     k_rows = input_rows_cov(k)
     pk_rows = input_rows_cov(pk)
-    logs_rows = input_rows_cov(log10s)
+    # The kernel takes the 2D array itself (the same rows), not a list of row views (accel.rows_2d).
+    logs_rows = log10s if accel.USE_NUMBA else input_rows_cov(log10s)
     rows = output_rows_cov(output)
     spectra_cov.tree_averages_logk_cov(k.shape[1], corner.size, k_rows,
                                        pk_rows, corner, weight, a, logs_rows,

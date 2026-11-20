@@ -446,10 +446,13 @@ def fftlog_execute_cov(work: fftlog_workspace_cov, first: int, nell: int, wave: 
     # like (k chi)^l there; node nk-1-extra holds (l+1)/chi_min. The extra
     # nodes at each end extend the k range beyond these two anchors.
     # The k grids (C lines 417-428).
-    for index in range(nell):
-        k0 = (first+index+1.0)/chi_max
-        for node in range(nk):
-            wave[index][node] = k0*math.exp((node-work.extra)*work.dlnchi)
+    if accel.USE_NUMBA and isinstance(wave, np.ndarray):  # the Numba kernel of the loop below (accel.py)
+        _fftlog_execute_cov_waves_nb(first, nell, nk, work.extra, work.dlnchi, chi_max, wave)
+    else:
+        for index in range(nell):
+            k0 = (first+index+1.0)/chi_max
+            for node in range(nk):
+                wave[index][node] = k0*math.exp((node-work.extra)*work.dlnchi)
 
     # A transform belongs to one field and one ell: it applies steps 3-6
     # of the derivation to that field's saved coefficients. Collapse both
@@ -603,6 +606,19 @@ def fftlog_free_cov(work: fftlog_workspace_cov) -> None:
     work.kernel = None
     # free(work): nothing in Python
     work = None  # noqa: F841
+
+
+@accel.njit
+def _fftlog_execute_cov_waves_nb(first, nell, nk, extra, dlnchi, chi_max, wave):
+    """Numba kernel of fftlog_execute_cov's k grids, in the plain loop's operations.
+
+    Parameters: first, nell, nk, extra, dlnchi, chi_max: as there; wave [>=nell][>=nk], written.
+    Returns: nothing.
+    """
+    for index in range(nell):
+        k0 = (first+index+1.0)/chi_max
+        for node in range(nk):
+            wave[index, node] = k0*math.exp((node-extra)*dlnchi)
 
 
 @accel.njit

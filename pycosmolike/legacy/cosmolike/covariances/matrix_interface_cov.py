@@ -18,7 +18,7 @@ import math
 
 import numpy as np
 
-from pycosmolike.legacy import log
+from pycosmolike.legacy import accel, log
 from pycosmolike.legacy.cosmolike.covariances import assembly_cov, gaussian_cov
 
 
@@ -153,6 +153,12 @@ def gaussian_matrix_cpp(spectra: matrix_array_cov, noise: matrix_array_cov, rows
     # `cosmolike/covariances/production_interface_cov.cpp`, suspected bug 1: the comment promises an exception, but
     # spdlog's critical and exit(1) end the process.
     for array in (spectra, noise, operators, pair_area):
+        if accel.USE_NUMBA:  # the same test by NumPy
+            if not np.all(np.isfinite(array)):
+                log.spdlog_critical("{}: Gaussian matrix inputs must be finite",
+                                    "gaussian_matrix_cpp")
+                raise SystemExit(1)
+            continue
         for index in range(array.size):
             if not math.isfinite(array.reshape(-1)[index]):
                 log.spdlog_critical("{}: Gaussian matrix inputs must be finite",
@@ -198,10 +204,15 @@ def gaussian_matrix_cpp(spectra: matrix_array_cov, noise: matrix_array_cov, rows
                 or b_spectra.shape[2] != nfield):
             log.spdlog_critical("{}: b_spectra must match spectra", "gaussian_matrix_cpp")
             raise SystemExit(1)
-        for index in range(b_spectra.size):
-            if not math.isfinite(b_spectra.reshape(-1)[index]):
+        if accel.USE_NUMBA:  # the same test by NumPy
+            if not np.all(np.isfinite(b_spectra)):
                 log.spdlog_critical("{}: b_spectra must be finite", "gaussian_matrix_cpp")
                 raise SystemExit(1)
+        else:
+            for index in range(b_spectra.size):
+                if not math.isfinite(b_spectra.reshape(-1)[index]):
+                    log.spdlog_critical("{}: b_spectra must be finite", "gaussian_matrix_cpp")
+                    raise SystemExit(1)
 
     # --- 2. PREPARE CONTIGUOUS SPECTRA AND REUSABLE BLOCK SCRATCH ---
 
@@ -218,14 +229,19 @@ def gaussian_matrix_cpp(spectra: matrix_array_cov, noise: matrix_array_cov, rows
         b_power = np.zeros(power.size)
         b_rows = [None]*(nfield*nfield)
     # The transpose (C lines 210-221).
-    for first in range(nfield):
-        for second in range(nfield):
-            row = power[(first*nfield+second)*nell:]
-            for ell in range(nell):
-                row[ell] = spectra[ell, first, second]
-                if b_power.size != 0:
-                    b_power[(first*nfield+second)*nell+ell] = \
-                        b_spectra[ell, first, second]
+    if accel.USE_NUMBA:  # the same copies by NumPy
+        power.reshape(nfield, nfield, nell)[:] = np.transpose(spectra[:nell, :nfield, :nfield], (1, 2, 0))
+        if b_power.size != 0:
+            b_power.reshape(nfield, nfield, nell)[:] = np.transpose(b_spectra[:nell, :nfield, :nfield], (1, 2, 0))
+    else:
+        for first in range(nfield):
+            for second in range(nfield):
+                row = power[(first*nfield+second)*nell:]
+                for ell in range(nell):
+                    row[ell] = spectra[ell, first, second]
+                    if b_power.size != 0:
+                        b_power[(first*nfield+second)*nell+ell] = \
+                            b_spectra[ell, first, second]
 
     # Row maps borrow the contiguous values above. Kernel rows already
     # have ell as their last axis, so only their addresses are collected.

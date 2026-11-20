@@ -8,7 +8,7 @@ comments, and the loops run in order; GSL goes through `gsl.py` by the C names, 
 """
 import math
 import numpy as np
-from pycosmolike.legacy import gsl, log
+from pycosmolike.legacy import accel, gsl, log
 from pycosmolike.legacy.cosmolike import basics, bias, cosmo3D, structs
 
 
@@ -1534,6 +1534,40 @@ def nz_source_photoz(zz: float, nj: int) -> float:
     return fine[0][nj+1][index] + delx * (b + delx * (c_i + delx * d))
 
 
+@accel.njit_inline
+def _nz_source_photoz_nb(zz, nj, args):
+    """Twin of nz_source_photoz's evaluation (after the tables are built) for the Numba kernels (accel.py), in its
+    operations; the midpoint path only (Ntable.photoz_histogram_akima 0), the bin in range.
+
+    Parameters: zz, nj; args, the tuple of nz_source_photoz_args (the built tables fine [2][ntomo+1][nzbins_fine],
+        zmin_fine, inv_dz_fine, nzbins_fine; the per-bin shift nuisance.photoz[0][0]). Returns: n(z) of bin nj.
+    """
+    fine, zmin_fine, inv_dz_fine, nzbins_fine, shift = args
+    zz = zz - shift[nj]
+    if zz <= zmin_fine or zz >= zmin_fine + (nzbins_fine - 1) / inv_dz_fine:
+        return 0.0
+    r = (zz - zmin_fine) * inv_dz_fine
+    index = int(r)
+    dx = 1.0 / inv_dz_fine
+    delx = (r - index) * dx
+    dy = fine[0, nj+1, index+1] - fine[0, nj+1, index]
+    c_i = fine[1, nj+1, index]
+    c_i1 = fine[1, nj+1, index+1]
+    b = (dy * inv_dz_fine) - dx * (c_i1 + 2.0 * c_i) / 3.0
+    d = (c_i1 - c_i) / (3.0 * dx)
+    return fine[0, nj+1, index] + delx * (b + delx * (c_i + delx * d))
+
+
+def nz_source_photoz_args() -> tuple | None:
+    """Not in the C: the arguments of _nz_source_photoz_nb (the tuple args), from the tables nz_source_photoz built
+    (it is called once first), or None on the Akima path, which has no twin."""
+    if 1 == structs.Ntable.photoz_histogram_akima:
+        return None
+    nz_source_photoz(0.5, 0)  # builds or refreshes the tables
+    return (_nz_source_photoz_fine, _nz_source_photoz_zmin_fine, _nz_source_photoz_inv_dz_fine,
+            _nz_source_photoz_nzbins_fine, np.ascontiguousarray(structs.nuisance.photoz[0, 0]))
+
+
 # ---------------------------------------------------------------------------
 # Integrand for the mean source redshift: z * n_j(z).
 #
@@ -2021,6 +2055,45 @@ def nz_lens_photoz(zz: float, nj: int) -> float:
     return res
 
 
+@accel.njit_inline
+def _nz_lens_photoz_nb(zz, nj, args):
+    """Twin of nz_lens_photoz's evaluation (its step 5, after the tables are built) for the Numba kernels
+    (accel.py), in its operations; the midpoint path only (Ntable.photoz_histogram_akima 0), the bin in range.
+
+    Parameters: zz, nj; args, the tuple of nz_lens_photoz_args (the built tables fine [2][ntomo+1][nzbins_fine],
+        zmin_fine, inv_dz_fine, nzbins_fine; the per-bin shift nuisance.photoz[1][0], stretch nuisance.photoz[1][1],
+        and fiducial mean redshift.clustering_zdist_z[ZDIST_MEAN]). Returns: n(z) of bin nj, as nz_lens_photoz's.
+    """
+    fine, zmin_fine, inv_dz_fine, nzbins_fine, shift, stretch, zmean = args
+    zz = (zz - shift[nj] - zmean[nj]) / stretch[nj] + zmean[nj]
+    if zz <= zmin_fine or zz >= zmin_fine + (nzbins_fine - 1) / inv_dz_fine:
+        return 0.0
+    r = (zz - zmin_fine) * inv_dz_fine
+    index = int(r)
+    dx = 1.0 / inv_dz_fine
+    delx = (r - index) * dx
+    dy = fine[0, nj+1, index+1] - fine[0, nj+1, index]
+    c_i = fine[1, nj+1, index]
+    c_i1 = fine[1, nj+1, index+1]
+    b = (dy * inv_dz_fine) - dx * (c_i1 + 2.0 * c_i) / 3.0
+    d = (c_i1 - c_i) / (3.0 * dx)
+    res = fine[0, nj+1, index] + delx * (b + delx * (c_i + delx * d))
+    res = res / stretch[nj]
+    return res
+
+
+def nz_lens_photoz_args() -> tuple | None:
+    """Not in the C: the arguments of _nz_lens_photoz_nb (the tuple args), from the tables nz_lens_photoz built (it is
+    called once first), or None on the Akima path, which has no twin."""
+    if 1 == structs.Ntable.photoz_histogram_akima:
+        return None
+    nz_lens_photoz(0.5, 0)  # builds or refreshes the tables
+    return (_nz_lens_photoz_fine, _nz_lens_photoz_zmin_fine, _nz_lens_photoz_inv_dz_fine,
+            _nz_lens_photoz_nzbins_fine, np.ascontiguousarray(structs.nuisance.photoz[1, 0]),
+            np.ascontiguousarray(structs.nuisance.photoz[1, 1]),
+            np.ascontiguousarray(structs.redshift.clustering_zdist_z[structs.ZDIST_MEAN]))
+
+
 # ---------------------------------------------------------------------------
 # Integrand for the mean lens redshift: z * n_j(z).
 #
@@ -2279,33 +2352,40 @@ def g_tomo(ainput: float, ni: int) -> float:
         nz_source_photoz(0.0, 0)  # init static variables
         da = (amax - amin) / (float(Na) - 1.0)  # fine
 
-        # The integrands on the fine grid (C lines 2304-2316).
-        # OpenMP: parallel for collapse(2) schedule(static) over j, i (C line 2304)
-        for j in range(structs.redshift.shear_nbin):
-            for i in range(Na):
-                a = amin + i*da
-                Pint[j][i] = nz_source_photoz(1./a-1., j) / (a * a)
-                c = cosmo3D.chi(amin + i*da)
-                if not (c > 0.0):
-                    log.log_fatal("division by zero (chi = 0)")
-                    raise SystemExit(1)
-                Qint[j][i] = Pint[j][i] / c
+        nz_args = nz_source_photoz_args() if accel.USE_NUMBA else None
+        if nz_args is not None:  # the Numba kernel of the two loops below (accel.py)
+            if not _g_tomo_table_nb(structs.redshift.shear_nbin, Na, x, amin, da, nz_args, cosmo3D.chi_args(), Pint,
+                                    Qint, table):
+                log.log_fatal("division by zero (chi = 0)")
+                raise SystemExit(1)
+        else:
+            # The integrands on the fine grid (C lines 2304-2316).
+            # OpenMP: parallel for collapse(2) schedule(static) over j, i (C line 2304)
+            for j in range(structs.redshift.shear_nbin):
+                for i in range(Na):
+                    a = amin + i*da
+                    Pint[j][i] = nz_source_photoz(1./a-1., j) / (a * a)
+                    c = cosmo3D.chi(amin + i*da)
+                    if not (c > 0.0):
+                        log.log_fatal("division by zero (chi = 0)")
+                        raise SystemExit(1)
+                    Qint[j][i] = Pint[j][i] / c
 
-        # The running trapezoid sums, kept at every x-th node (C lines 2317-2333).
-        # OpenMP: parallel for schedule(static) over j (C line 2317)
-        for j in range(structs.redshift.shear_nbin):
-            P = 0.0
-            Q = 0.0
-            # 1st point: 0 (P = Q = 0; the source n(z) support starts at amin)
-            table[j][0] = 0.0
-            for i in range(1, Na):
-                P += 0.5 * da * (Pint[j][i-1] + Pint[j][i])
-                Q += 0.5 * da * (Qint[j][i-1] + Qint[j][i])
-                # every x-th fine step lands on coarse node k; assemble the
-                # kernel there from the running sums: g = P - chi * Q
-                if i % x == 0:
-                    k = i // x
-                    table[j][k] = P - cosmo3D.chi(amin+i*da) * Q  # that is glens
+            # The running trapezoid sums, kept at every x-th node (C lines 2317-2333).
+            # OpenMP: parallel for schedule(static) over j (C line 2317)
+            for j in range(structs.redshift.shear_nbin):
+                P = 0.0
+                Q = 0.0
+                # 1st point: 0 (P = Q = 0; the source n(z) support starts at amin)
+                table[j][0] = 0.0
+                for i in range(1, Na):
+                    P += 0.5 * da * (Pint[j][i-1] + Pint[j][i])
+                    Q += 0.5 * da * (Qint[j][i-1] + Qint[j][i])
+                    # every x-th fine step lands on coarse node k; assemble the
+                    # kernel there from the running sums: g = P - chi * Q
+                    if i % x == 0:
+                        k = i // x
+                        table[j][k] = P - cosmo3D.chi(amin+i*da) * Q  # that is glens
         # The new stamps (C lines 2334-2337).
         _g_tomo_cache[0] = structs.Ntable.random
         _g_tomo_cache[1] = structs.cosmology.random
@@ -2319,6 +2399,29 @@ def g_tomo(ainput: float, ni: int) -> float:
     dac = (amax - amin) / (float(structs.Ntable.N_a) - 1.0)  # coarse
     return 0.0 if (ainput <= amin or ainput > 1.0 - dac) else \
         basics.interpol1d(table[ni], structs.Ntable.N_a, amin, amax, dac, ainput)
+
+
+@accel.njit_inline
+def _g_tomo_nb(ainput, ni, args):
+    """Twin of g_tomo's evaluation (after its table is built) for the Numba kernels (accel.py), in its operations; the
+    bin in range.
+
+    Parameters: ainput, ni; args, the tuple of g_tomo_args (the table [shear_nbin][N_a], N_a, amin, amax, dac).
+    Returns: g(a, ni), as g_tomo's.
+    """
+    table, N_a, amin, amax, dac = args
+    return 0.0 if (ainput <= amin or ainput > 1.0 - dac) else \
+        basics._interpol1d_nb(table[ni], N_a, amin, amax, dac, ainput)
+
+
+def g_tomo_args() -> tuple:
+    """Not in the C: the arguments of _g_tomo_nb (the tuple args), from the table g_tomo built (it is called once
+    first), with the range g_tomo computes at each call."""
+    g_tomo(0.5, 0)  # builds or refreshes the table
+    amin = 1.0/(zmax_source_photoz() + 1.0)
+    amax = 0.999999
+    dac = (amax - amin) / (float(structs.Ntable.N_a) - 1.0)
+    return (_g_tomo_table, int(structs.Ntable.N_a), amin, amax, dac)
 
 
 # The static locals of g2_tomo (C lines 2414-2418), with C's initial values (zero, NULL).
@@ -2612,28 +2715,33 @@ def g_lens(a: float, ni: int) -> float:
         nz_lens_photoz(0.0, 0)
         da = (amax - amin) / (float(Na) - 1.0)
 
-        # The integrands on the fine grid (C lines 2619-2627).
-        # OpenMP: parallel for collapse(2) schedule(static) over j, i (C line 2619)
-        for j in range(structs.redshift.clustering_nbin):
-            for i in range(Na):
-                ap = amin + i * da
-                z = 1.0/ap - 1.0
-                Pint[j][i] = nz_lens_photoz(z, j) / (ap * ap)
-                Qint[j][i] = Pint[j][i] / cosmo3D.chi(amin + i * da)
+        nz_args = nz_lens_photoz_args() if accel.USE_NUMBA else None
+        if nz_args is not None:  # the Numba kernel of the two loops below (accel.py)
+            _g_lens_table_nb(structs.redshift.clustering_nbin, Na, x, amin, da, nz_args, cosmo3D.chi_args(), Pint, Qint,
+                             table)
+        else:
+            # The integrands on the fine grid (C lines 2619-2627).
+            # OpenMP: parallel for collapse(2) schedule(static) over j, i (C line 2619)
+            for j in range(structs.redshift.clustering_nbin):
+                for i in range(Na):
+                    ap = amin + i * da
+                    z = 1.0/ap - 1.0
+                    Pint[j][i] = nz_lens_photoz(z, j) / (ap * ap)
+                    Qint[j][i] = Pint[j][i] / cosmo3D.chi(amin + i * da)
 
-        # The running trapezoid sums, kept at every x-th node (C lines 2628-2642).
-        # OpenMP: parallel for schedule(static) over j (C line 2628)
-        for j in range(structs.redshift.clustering_nbin):
-            P = 0.0
-            Q = 0.0
-            table[j][0] = P - cosmo3D.chi(amin) * Q  # 1st point: 0 (P = Q = 0; the lens
-                                                     # n(z) support starts at amin)
-            for i in range(1, Na):
-                P += 0.5 * da * (Pint[j][i-1] + Pint[j][i])
-                Q += 0.5 * da * (Qint[j][i-1] + Qint[j][i])
-                if i % x == 0:
-                    k = i // x
-                    table[j][k] = P - cosmo3D.chi(amin + i * da) * Q
+            # The running trapezoid sums, kept at every x-th node (C lines 2628-2642).
+            # OpenMP: parallel for schedule(static) over j (C line 2628)
+            for j in range(structs.redshift.clustering_nbin):
+                P = 0.0
+                Q = 0.0
+                table[j][0] = P - cosmo3D.chi(amin) * Q  # 1st point: 0 (P = Q = 0; the lens
+                                                         # n(z) support starts at amin)
+                for i in range(1, Na):
+                    P += 0.5 * da * (Pint[j][i-1] + Pint[j][i])
+                    Q += 0.5 * da * (Qint[j][i-1] + Qint[j][i])
+                    if i % x == 0:
+                        k = i // x
+                        table[j][k] = P - cosmo3D.chi(amin + i * da) * Q
         # The new stamps (C lines 2643-2646).
         _g_lens_cache[0] = structs.Ntable.random
         _g_lens_cache[1] = structs.cosmology.random
@@ -2647,6 +2755,84 @@ def g_lens(a: float, ni: int) -> float:
     dac = (amax - amin) / (float(structs.Ntable.N_a) - 1.0)  # coarse
     return 0.0 if (a < amin or a > 1.0 - dac) else \
         basics.interpol1d(table[ni], structs.Ntable.N_a, amin, amax, dac, a)
+
+
+@accel.njit_inline
+def _g_lens_nb(a, ni, args):
+    """Twin of g_lens's evaluation (after its table is built) for the Numba kernels (accel.py), in its operations; the
+    bin in range.
+
+    Parameters: a, ni; args, the tuple of g_lens_args (the table [clustering_nbin][N_a], N_a, amin, amax, dac).
+    Returns: g(a, ni), as g_lens's.
+    """
+    table, N_a, amin, amax, dac = args
+    return 0.0 if (a < amin or a > 1.0 - dac) else \
+        basics._interpol1d_nb(table[ni], N_a, amin, amax, dac, a)
+
+
+def g_lens_args() -> tuple:
+    """Not in the C: the arguments of _g_lens_nb (the tuple args), from the table g_lens built (it is called once
+    first), with the range g_lens computes at each call."""
+    g_lens(0.5, 0)  # builds or refreshes the table
+    amin = 1.0 / (zmax_lens_photoz() + 1.0)
+    amax = 0.999999
+    dac = (amax - amin) / (float(structs.Ntable.N_a) - 1.0)
+    return (_g_lens_table, int(structs.Ntable.N_a), amin, amax, dac)
+
+
+@accel.njit
+def _g_tomo_table_nb(nbin, Na, x, amin, da, nz_args, chi_args, Pint, Qint, table):
+    """Numba kernel of g_tomo's two loops (the integrands on the fine grid, then the running trapezoid sums read
+    every x steps), with nz_source_photoz and chi through their twins, in the plain loops' operations.
+
+    Parameters: nbin, Na, x, amin, da: as there; nz_args, chi_args: the twins' arguments; Pint, Qint [nbin][>=Na]
+        and table [nbin][>=N_a], written.
+    Returns: True, or False on chi <= 0 (the plain loop's fatal error).
+    """
+    for j in range(nbin):
+        for i in range(Na):
+            a = amin + i*da
+            Pint[j, i] = _nz_source_photoz_nb(1./a-1., j, nz_args) / (a * a)
+            c = cosmo3D._chi_all_nb(amin + i*da, chi_args)[0]
+            if not (c > 0.0):
+                return False
+            Qint[j, i] = Pint[j, i] / c
+    for j in range(nbin):
+        P = 0.0
+        Q = 0.0
+        table[j, 0] = 0.0
+        for i in range(1, Na):
+            P += 0.5 * da * (Pint[j, i-1] + Pint[j, i])
+            Q += 0.5 * da * (Qint[j, i-1] + Qint[j, i])
+            if i % x == 0:
+                k = i // x
+                table[j, k] = P - cosmo3D._chi_all_nb(amin+i*da, chi_args)[0] * Q
+    return True
+
+
+@accel.njit
+def _g_lens_table_nb(nbin, Na, x, amin, da, nz_args, chi_args, Pint, Qint, table):
+    """Numba kernel of g_lens's two loops, with nz_lens_photoz and chi through their twins, in the plain loops'
+    operations.
+
+    Parameters: as _g_tomo_table_nb's, nz_args those of nz_lens_photoz. Returns: nothing.
+    """
+    for j in range(nbin):
+        for i in range(Na):
+            ap = amin + i * da
+            z = 1.0/ap - 1.0
+            Pint[j, i] = _nz_lens_photoz_nb(z, j, nz_args) / (ap * ap)
+            Qint[j, i] = Pint[j, i] / cosmo3D._chi_all_nb(amin + i * da, chi_args)[0]
+    for j in range(nbin):
+        P = 0.0
+        Q = 0.0
+        table[j, 0] = P - cosmo3D._chi_all_nb(amin, chi_args)[0] * Q
+        for i in range(1, Na):
+            P += 0.5 * da * (Pint[j, i-1] + Pint[j, i])
+            Q += 0.5 * da * (Qint[j, i-1] + Qint[j, i])
+            if i % x == 0:
+                k = i // x
+                table[j, k] = P - cosmo3D._chi_all_nb(amin + i * da, chi_args)[0] * Q
 
 
 # The static locals of g_cmb (C lines 2680-2682), with C's initial values.

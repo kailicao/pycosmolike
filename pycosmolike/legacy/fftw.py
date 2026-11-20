@@ -104,6 +104,15 @@ def fftw_execute_dft_c2r(p: fftw_plan, in_: np.ndarray, out: np.ndarray) -> None
     out[:n] = np.fft.irfft(x, n, norm="forward")
 
 
+def fftw_execute_dft_c2r_rows(p: fftw_plan, in_rows: np.ndarray, out_rows: np.ndarray) -> None:
+    """Not in FFTW: fftw_execute_dft_c2r on each row of in_rows (complex128, at least n/2+1 columns) into the same row
+    of out_rows (at least n columns), in one call of NumPy's inverse real FFT along the last axis. Each row's values
+    are those of a call of fftw_execute_dft_c2r on that row (NumPy's pocketfft transforms the rows of a batch as it
+    transforms a single row; checked bit for bit on the transform sizes of the FFTLog)."""
+    n = p.n
+    out_rows[:, :n] = np.fft.irfft(in_rows[:, :n // 2 + 1], n, norm="forward", axis=-1)
+
+
 def fftw_execute(p: fftw_plan) -> None:
     """Run a plan on the arrays it was planned on."""
     if p.kind == "dft": fftw_execute_dft(p, p.in_, p.out)

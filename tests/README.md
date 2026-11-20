@@ -41,14 +41,14 @@ PYCOSMOLIKE_VERSION=dc1 PYTHONPATH=build/trace/pylib159 python pycosmolike/tests
 
 # The vectors.
 PYCOSMOLIKE_VERSION=dc1 OMP_NUM_THREADS=1 python pycosmolike/tests/driver.py py build/dc1_real dc1.dataset pycosmolike/tests/params/dc1_real_ml.json build/out/toggle/camb_dc1_real_ml_dc1.npz build/out/toggle/py_real_ml_dc1.npy
-PYCOSMOLIKE_VERSION=dc1 python pycosmolike/tests/fourier_dv.py py pycosmolike/tests/params/dc1_fourier_ml.json build/out/toggle/camb_dc1_fourier_ml_dc1.npz build/out/toggle/py_fourier_ml_dc1.npz
+cd pycosmolike/tests && PYCOSMOLIKE_VERSION=dc1 python fourier_project.py dv py params/dc1_fourier_ml.json ../../build/out/toggle/camb_dc1_fourier_ml_dc1.npz ../../build/out/toggle/py_fourier_project_dc1.npy && cd ../..
 
 # Against the Fisher paper's vectors and the 2025 C build's (Delta chi^2 under the challenge's covariance, max |frac| per block).
 cd pycosmolike/tests && python dc1_compare.py real ../../build/out/toggle/py_real_ml_dc1.npy "py dc1"
-python dc1_compare.py fourier ../../build/out/toggle/py_fourier_ml_dc1.npz "py dc1"
+python dc1_compare.py fourier ../../build/out/toggle/py_fourier_project_dc1.npy "py dc1"
 ```
 
-`dc1_compare.py` reads the paper's vectors from `cpip-fisher-2025/` and the 2025 C build's from `trace/out/` in the build folder (the June 2025 code built out of tree and run there with CAMB 1.5.9; it reproduces the paper's vectors to 7e-14).
+The Fourier vector of `"dc1"` is the project's own assembly (`fourier_project.py`, the core's `compute_X_N_masked`), which reads the C_l tables as the 2025 Fourier project did; `fourier_dv.py` evaluates the spectra exactly at the multipoles and so does not reproduce the 2025 vectors. `dc1_compare.py` reads the paper's vectors from `cpip-fisher-2025/` and the 2025 C build's from `trace/out/` in the build folder (the June 2025 code built out of tree and run there with CAMB 1.5.9; it reproduces the paper's vectors to 7e-14).
 
 `TRACE_EVERY=60` before `driver.py` prints the Python stack every 60 seconds, to see where a slow run is.
 
@@ -62,7 +62,8 @@ python dc1_compare.py fourier ../../build/out/toggle/py_fourier_ml_dc1.npz "py d
 - `fourier_dv.py`, `compare_fourier.py`: the Fourier-space vector, assembled from the interface's Limber spectra, and its comparison.
 - `cov_run.py`, `cov_compare.py`: the core's covariance with the challenge's survey (`COV_LOW=1` for a coarse setting), and its comparison with another run or with CosmoCov's file.
 - `cov_kernels.py`, `compare_kernels.py`: the covariance's Gaussian kernels on small synthetic inputs, and their comparison.
-- `test_kernels.py`: each Numba kernel (`legacy/accel.py`) against the plain loop it replaces, on the DC1 setup (`ONLY=<name>` runs one case). It runs the kernels' public functions both ways on the cases it lists, which include the Sheth–Mo–Tormen bias and the Duffy concentration; the RSD branch of the FFTLog coefficients is not reached, since the bindings refuse a non-Limber covariance with RSD, as the C does. With the kernels, the full covariance runs in Python in 1,414 s on one thread (a single run on a 4-core laptop); `PYCOSMOLIKE_NO_NUMBA=1` turns them off. `SAMPLE_TO=<file>` makes `cov_run.py` write a sampling profile of where the Python spends its time.
+- `test_kernels.py`: each Numba kernel (`legacy/accel.py`) against the plain loop it replaces, on the DC1 setup (`ONLY=<name>` runs one case), compared bit for bit. It runs the kernels' public functions both ways on the cases it lists: the covariance's, which include the Sheth–Mo–Tormen bias and the Duffy concentration, then the data vector's (the real-space functions at LMAX = 3000, the Fourier spectra, `read_table` on the challenge's tables and on malformed texts, the inverse covariance); the RSD branch of the FFTLog coefficients is not reached, since the bindings refuse a non-Limber covariance with RSD, as the C does. With the kernels, the full covariance runs in Python in 1,414 s on one thread (Nov 13, 2026) and 242.7 s on four threads with the parallel kernels (Nov 17; single runs on a 4-core laptop; `results.md`), the real-space data vector in 1.1 s after a 4.2 s setup; `PYCOSMOLIKE_NO_NUMBA=1` turns them off. `SAMPLE_TO=<file>` makes `cov_run.py` write a sampling profile of where the Python spends its time.
+- `test_npyio.py`: the NPY path (the repository's README, Conventions: The NPY path) against the text path: each DC1 table's binary copy against its parse, bit for bit, the errors of a missing file and a malformed text, the covariance's kept inverse (bit for bit with the computed one; a miss writes, a hit loads; a changed mask or covariance misses; a damaged or missing copy is computed again), and the real-space vector and both Fourier vectors (`fourier_dv.py`, `fourier_project.py`) run on both paths and compared bit for bit, with their setup times (`INVERSES=0` skips the inverse, `VECTORS=0` the vectors).
 - `fourier_project.py`: the Roman Fourier project, built as above, driven as its likelihood does, and its comparisons (its docstring gives the commands).
 - `params/`: the parameter points (`dc1_*_ml.json`, the Fisher paper's maximum-likelihood points; `dc1_*_assumed_truth.json`, round values near them, since the challenge does not publish its truth; `example1_frozen.json`, the Roman project's frozen test point).
 - `results.md`: the results table.

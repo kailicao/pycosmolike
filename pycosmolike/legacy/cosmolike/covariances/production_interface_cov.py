@@ -48,7 +48,7 @@ import math
 
 import numpy as np
 
-from pycosmolike.legacy import log
+from pycosmolike.legacy import accel, log
 from pycosmolike.legacy.cosmolike import IA, basics, structs
 from pycosmolike.legacy.cosmolike.covariances import (
     components_interface_cov,
@@ -321,6 +321,14 @@ def covariance_limber_spectra(ell: np.ndarray, a_edges: np.ndarray, nquad: int, 
         # (C lines 283-299).
         for first in range(nfield):
             for second in range(first, nfield):
+                if accel.USE_NUMBA:  # the same copies by NumPy
+                    spectra[:, first, second] = rows[pair][:nell]
+                    spectra[:, second, first] = rows[pair][:nell]
+                    if b_triangular is not None:
+                        b_spectra[:, first, second] = b_triangular[pair][:nell]
+                        b_spectra[:, second, first] = b_triangular[pair][:nell]
+                    pair += 1
+                    continue
                 for node in range(nell):
                     spectra[node, first, second] = rows[pair][node]
                     spectra[node, second, first] = rows[pair][node]

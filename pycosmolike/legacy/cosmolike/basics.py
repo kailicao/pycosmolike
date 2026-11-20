@@ -21,6 +21,7 @@ import math
 
 import numpy as np
 
+from pycosmolike.legacy import accel
 from pycosmolike.legacy import gsl
 from pycosmolike.legacy import log
 from pycosmolike.legacy import simde
@@ -296,6 +297,8 @@ def simd_array_sum(a: np.ndarray, n: int) -> float:
     a: the input array, length n (need not be aligned); n: the number of elements to sum. Returns the sum.
     """
     # The accumulators (C lines 198-203).
+    if accel.USE_NUMBA:  # the Numba kernel of the loops below (accel.py)
+        return _simd_array_sum_nb(a, n)
     # setzero: all four lanes of accum_A start at 0.0; lane l collects
     # a[q + l] over the main-loop steps (scalar: sum_A[l] = 0.0)
     accum_A = simde.simde_mm256_setzero_pd()
@@ -316,6 +319,28 @@ def simd_array_sum(a: np.ndarray, n: int) -> float:
 
     # The lanes, then the scalar tail: remaining 0-7 elements, one at a time (C lines 214-218).
     result = simd_horizontal_sum(accum_A) + simd_horizontal_sum(accum_B)
+    while q < n:
+        result += a[q]
+        q += 1
+    return result
+
+
+@accel.njit_inline
+def _simd_array_sum_nb(a, n):
+    """Numba kernel of simd_array_sum (inlined into a kernel that calls it): lane m of accumulator A sums
+    a[8p + m] and of B a[8p + 4 + m] in increasing p, then each accumulator's lanes ((0 + 1) + 2) + 3, A's total
+    plus B's, and the scalar tail, as simd_array_sum and simd_horizontal_sum add them.
+
+    Parameters: a [>= n]; n. Returns: the sum.
+    """
+    A0 = 0.0; A1 = 0.0; A2 = 0.0; A3 = 0.0
+    B0 = 0.0; B1 = 0.0; B2 = 0.0; B3 = 0.0
+    q = 0
+    while q <= n - 8:
+        A0 += a[q]; A1 += a[q + 1]; A2 += a[q + 2]; A3 += a[q + 3]
+        B0 += a[q + 4]; B1 += a[q + 5]; B2 += a[q + 6]; B3 += a[q + 7]
+        q += 8
+    result = (A0 + A1 + A2 + A3) + (B0 + B1 + B2 + B3)
     while q < n:
         result += a[q]
         q += 1
@@ -969,6 +994,26 @@ def set_bin_average(i_theta: int, j_L: int) -> bin_avg:
     return r
 
 
+def _set_bin_average_rows(ntheta: int, lmax: int, Pmin: np.ndarray, Pmax: np.ndarray, dPmin: np.ndarray,
+                          dPmax: np.ndarray) -> None:
+    """Not in the C: the values set_bin_average(i, l) returns for every bin i < ntheta and l <= lmax, copied from its
+    table in one step per row, for the Numba path of the real-space functions (cosmo2D.xi_pm_tomo, w_gammat_tomo,
+    w_gg_tomo), which otherwise call it once per (i, l). The table must already be current (a call of
+    set_bin_average first); dPmin and dPmax may be None, when only P_l is needed.
+
+    ntheta, lmax: the extents; Pmin, Pmax, dPmin, dPmax: [ntheta][lmax+1] outputs, written in place.
+    """
+    P = _set_bin_average_P
+    if (P is None or _set_bin_average_ntheta != ntheta or ntheta > structs.Ntable.Ntheta
+            or lmax > structs.Ntable.LMAX):
+        log.log_fatal("_set_bin_average_rows: the table of set_bin_average is not built for these extents")
+        raise SystemExit(1)
+    for k, out in enumerate((Pmin, Pmax, dPmin, dPmax)):
+        if out is not None:
+            for i in range(ntheta):
+                out[i][:lmax + 1] = P[k][i][:lmax + 1]
+
+
 # ---------------------------------------------------------------------------
 # Perform 1D linear interpolation on a uniformly spaced grid.
 #
@@ -994,6 +1039,10 @@ def interpol1d(f: np.ndarray, n: int, a: float, b: float, dx: float, x: float) -
         else:
             ans = (r - i) * (f[i + 1] - f[i]) + f[i]
     return ans
+
+
+# Not in the C: interpol1d is pure, so it is its own twin, compiled into the Numba kernels that call it (accel.py).
+_interpol1d_nb = accel.njit_inline(interpol1d)
 
 
 # The input has one coordinate per cell, not an explicit final edge.
@@ -1309,6 +1358,11 @@ def spline2d_upsample_uniform(zc: np.ndarray, nxc: int, nyc: int, dxc: float, dy
     dxc, dyc: coarse grid spacings along x and y; zf: output fine table [nxf][nyf] (malloc2d layout), written in
     place; nxf, nyf: fine node counts. Returns nothing.
     """
+    if (accel.USE_NUMBA and isinstance(zc, np.ndarray) and zc.ndim == 2 and isinstance(zf, np.ndarray)
+            and zf.ndim == 2):  # the Numba kernel of the passes below (accel.py)
+        _spline2d_upsample_uniform_nb(zc, nxc, nyc, dxc, dyc, zf, nxf, nyf)
+        return
+
     # shared endpoints fix the fine spacings: (nxf - 1) dxf = (nxc - 1) dxc
     # and likewise along y (C lines 1278-1281)
     dxf = dxc * (float(nxc - 1)) / (float(nxf - 1))
@@ -1566,6 +1620,109 @@ def spline2d_upsample_uniform(zc: np.ndarray, nxc: int, nyc: int, dxc: float, dy
     mq = None
     cbuf = None
     w = None
+
+
+@accel.njit
+def _spline_coeffs_uniform_nb(y, n, dx, c, scratch):
+    """Numba twin of spline_coeffs_uniform, its scratch passed in: the same Thomas solve, operation by operation."""
+    inv_dx2 = 3.0/(dx*dx)
+    c[0] = 0.0
+    scratch[0] = 0.0
+    for i in range(1, n - 1):
+        rhs = inv_dx2*(y[i-1] - 2.0*y[i] + y[i+1])
+        m = 1.0/(4.0 - scratch[i-1])
+        c[i] = (rhs - c[i-1])*m
+        scratch[i] = m
+    c[n-1] = 0.0
+    for i in range(n - 2, 0, -1):
+        c[i] -= scratch[i]*c[i+1]
+
+
+@accel.njit
+def _spline2d_upsample_uniform_nb(zc, nxc, nyc, dxc, dyc, zf, nxf, nyf):
+    """Numba kernel of spline2d_upsample_uniform: the same two passes, operation by operation; in pass 2 the columns
+    of the four-lane body (the first 4*(nyf//4)) are fused where simde fuses them (the back substitution's fnmadd,
+    the Horner rows' three fmadds, as accel.fma) and the last nyf % 4 columns round as the plain tail.
+
+    Parameters: as spline2d_upsample_uniform's, zc [nxc][nyc] and zf [nxf][nyf] 2D arrays (zf written in place).
+    Returns: nothing.
+    """
+    dxf = dxc*(float(nxc - 1))/(float(nxf - 1))
+    dyf = dyc*(float(nyc - 1))/(float(nyf - 1))
+    n4 = nyf - nyf % 4  # the columns of the four-lane body
+
+    tmp = np.empty((nxc, nyf))
+    cx = np.empty((nxc, nyf))
+    bx = np.empty((nxc, nyf))
+    dx3 = np.empty((nxc, nyf))
+    ncmax = nxc if (nxc > nyc) else nyc
+    cbuf = np.empty(ncmax)
+    scratch = np.empty(ncmax)
+
+    # pass 1 (along y)
+    qy = np.empty(nyf, dtype=np.int32)
+    ey = np.empty(nyf)
+    for j in range(nyf):
+        r = float(j)*dyf/dyc
+        q = int(r)
+        if q > nyc - 2:
+            q = nyc - 2
+        qy[j] = q
+        ey[j] = (r - q)*dyc
+    by = np.empty(nyc - 1)
+    dy = np.empty(nyc - 1)
+    for i in range(nxc):
+        y = zc[i]
+        _spline_coeffs_uniform_nb(y, nyc, dyc, cbuf, scratch)
+        for q in range(nyc - 1):
+            by[q] = (y[q+1] - y[q])/dyc - dyc*(cbuf[q+1] + 2.0*cbuf[q])/3.0
+            dy[q] = (cbuf[q+1] - cbuf[q])/(3.0*dyc)
+        for j in range(nyf):
+            q = qy[j]
+            d = ey[j]
+            tmp[i, j] = y[q] + d*(by[q] + d*(cbuf[q] + d*dy[q]))
+
+    # pass 2 (along x): forward elimination (body and tail round alike)
+    mq = np.empty(nxc)
+    inv_dx2 = 3.0/(dxc*dxc)
+    mq[0] = 0.0
+    for j in range(nyf):
+        cx[0, j] = 0.0
+        cx[nxc-1, j] = 0.0
+    for q in range(1, nxc - 1):
+        m = 1.0/(4.0 - mq[q-1])
+        mq[q] = m
+        for j in range(nyf):
+            rhs = inv_dx2*(tmp[q-1, j] - 2.0*tmp[q, j] + tmp[q+1, j])
+            cx[q, j] = (rhs - cx[q-1, j])*m
+
+    # back substitution: fnmadd in the body, c1 - m*c2 in the tail
+    for q in range(nxc - 2, 0, -1):
+        m = mq[q]
+        for j in range(n4):
+            cx[q, j] = accel.fma(-m, cx[q+1, j], cx[q, j])
+        for j in range(n4, nyf):
+            cx[q, j] -= m*cx[q+1, j]
+
+    # per-interval b and d (body and tail round alike)
+    for q in range(nxc - 1):
+        for j in range(nyf):
+            bx[q, j] = (tmp[q+1, j] - tmp[q, j])/dxc - dxc*(cx[q+1, j] + 2.0*cx[q, j])/3.0
+            dx3[q, j] = (cx[q+1, j] - cx[q, j])/(3.0*dxc)
+
+    # the fine rows: three fmadds in the body, the unfused Horner form in the tail
+    for i in range(nxf):
+        r = float(i)*dxf/dxc
+        q = int(r)
+        if q > nxc - 2:
+            q = nxc - 2
+        d = (r - q)*dxc
+        for j in range(n4):
+            h = accel.fma(d, dx3[q, j], cx[q, j])
+            g = accel.fma(d, h, bx[q, j])
+            zf[i, j] = accel.fma(d, g, tmp[q, j])
+        for j in range(n4, nyf):
+            zf[i, j] = tmp[q, j] + d*(bx[q, j] + d*(cx[q, j] + d*dx3[q, j]))
 
 
 # ---------------------------------------------------------------------------
