@@ -6,7 +6,7 @@ pycosmolike is a Python version of [CosmoLike](https://github.com/CosmoLike)'s c
 
 ## What it is
 
-`pycosmolike/legacy/` is a translation that keeps CosmoLike's current structure: one Python module per C or C++ source file (`legacy/cosmolike/cosmo2D.py` for `cosmolike/cosmo2D.c`, with what `cosmolike/cosmo2D.h` declares) and one function per function, made from cocoa-cosmolike-core at 3ab49b0 (Nov 4, 2026) and cocoa_roman_real at 0559522 (Oct 16, 2026). Each module is shown, function by function, beside its original on the documentation site of the code, which explains every file. The new, object-oriented package is designed on that site's design page; its first stage is under way (The object-oriented package, below).
+`pycosmolike/legacy/` is a translation that keeps CosmoLike's current structure: one Python module per C or C++ source file (`legacy/cosmolike/cosmo2D.py` for `cosmolike/cosmo2D.c`, with what `cosmolike/cosmo2D.h` declares) and one function per function, made from cocoa-cosmolike-core at 3ab49b0 (Nov 4, 2026) and cocoa_roman_real at 0559522 (Oct 16, 2026). Each module is shown, function by function, beside its original on the documentation site of the code, which explains every file. This branch, `legacy`, holds the translation alone and tracks the C version; the object-oriented version, designed on that site's design page, is on the branch `main` (The branches, below).
 
 ## Status
 
@@ -18,23 +18,9 @@ Every C and C++ source file of the two repositories at those commits is translat
 
 **Development tools.** The scripts that check and time the code, compare it with CosmoLike's compiled C, and build that C are in `tools/` (its README).
 
-## The object-oriented package (in progress)
+## The branches
 
-The design page's route, step 3: the new classes, family by family, each first wrapping the legacy functions (writing their global structures from its own state), then replacing them, with the data vectors identical bit for bit to the legacy path's at every step (`tests/oo_bench.py`, `tests/oo_bench_fourier.py`). Nothing in it changes a result. The modules, layered by dependency: `config.py` (`Config`, the run's settings by family, from YAML, a dictionary, or a `.dataset` file; `configs/roman_real.yaml`), `survey.py` (`Survey`, `Footprint`, `Sample`), `cosmology.py` (`Cosmology` with a pluggable `Provider`, `Baryons`, `OneLoop`), `halo.py` (`HaloModel`), `layout.py` (`Layout`: probes, angular bins or bands, pairs, blocks), `tracers.py` (`Shear`, `GalaxyDensity`), `twopoint.py` (`TwoPoint`), `datavector.py` (`DataVector`), `likelihood.py` (`Likelihood`), `covariance.py` (`Covariance`), `model.py` (`Model`, one point: `Model.from_config(cfg)`, then `model.update(params, tables)`), and `forecast.py` (`covariance_from_forecast`, a forecast's covariance with its survey built as a `Model`), with `ownership.py` keeping which model set up CosmoLike's global structures last, and thin scripts in `drivers/`:
-
-```python
-from pycosmolike.config import Config
-from pycosmolike.likelihood import Likelihood
-from pycosmolike.model import Model
-
-cfg = Config.from_dataset("build/dc1_real", "dc1.dataset")
-model = Model.from_config(cfg)
-like = Likelihood.from_config(cfg, model.layout)  # Or Likelihood(data, covariance, model.layout, mask).
-model.update(params, camb_tables)           # the nuisance parameters by name; the provider's tables
-chi2 = like.chi2(model.compute_data_vector(like.mask))
-```
-
-Replaced so far: the settings and accuracy grids; the samples' tables and supports; the cosmology's tables, the arguments of its interpolators, and the cosmology at the Limber integrals' nodes; the tracers' models and nuisance (the point mass included), their n(z) interpolants and lensing efficiencies, and the lens bins' Limber ranges and panels; the layout (probes, bins or bands, pairs, blocks); the two-point functions' real-space projection (its operators built once per run), their Limber tables and integrals in real and Fourier space, and the non-Limber correction (its orchestration and engines), the legacy numerical kernels (the integrands' sums, the FFTLog transforms) called with the families' arguments, all kept by the versions of the families they read instead of random keys; the data vector's assembly (real and Fourier space); the likelihood (mask, data, inverse covariance, chi^2); the covariance's setup (its survey built as a `Model`) and assembly (the Python of the core's covariance layer, now `Covariance`'s own). Wrapped: the FAST-PT tables, the halo model, and the covariance's C code (its spectra, windows, halo-model integrals, and projections, on the legacy bindings, with the forecast's own survey). The classes' numerics are in `pycosmolike/kernels/` (array-in, array-out Numba functions with no state, copied from the legacy translation's kernels in their operations, FFTLog's two phases included); the plain loops are still the legacy ones. The Cobaya adapter (`pycosmolike/cobaya.py`, `CosmolikeLikelihood`; Cobaya is an optional dependency) evaluates the model at a point, with the tables from Cobaya's CAMB or from a theory component (`tests/oo_cobaya.py`). While any family runs on the legacy translation, one `Model` is active in a process at a time: Once another is set up (or a covariance computed without a model), the earlier one raises until `model.activate()` sets it up again at its last point. The tracers keep their nuisance parameters as attributes and hand them to the kernels, writing CosmoLike's global structures only as a copy for the legacy code that still reads them; the code version reproduced is a setting of the configuration (`accuracy.cosmolike_version`).
+`legacy` (this branch) holds the translation, `pycosmolike/legacy/`, with its Numba kernels beside the plain loops, its tests, and the version toggle; it follows the C. `main` holds the object-oriented version, which stands alone, without `legacy/`. The two were split from one tree in which both were checked bit for bit against the same references (`tests/results.md`, Dec 3, 2026).
 
 ## The version toggle
 
