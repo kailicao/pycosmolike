@@ -1,8 +1,9 @@
 """The real-space operators and the Legendre sums.
 
-Copied from the legacy translation's Numba kernels (pycosmolike/legacy/cosmolike/, the module named above each), in
-their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The legacy
-modules keep their own copies, the translation's reference.
+From the translation's Numba kernels (the `legacy` branch's pycosmolike/legacy/cosmolike/, the module named above each),
+in their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The
+translation's modules in `_cosmolike/` import them from here; the `legacy` branch keeps its own copies beside their
+plain loops, the reference.
 
 """
 
@@ -159,3 +160,26 @@ def _legendre_sums_xipm_nb(NSIZE, ntheta, lmin, lmax, Glp, Glm, Cl_EE, Cl_BB, xi
         for i in range(ntheta):
             xip[nz*ntheta + i] = accp[nz, i]
             xim[nz*ntheta + i] = accm[nz, i]
+
+
+# From pycosmolike/legacy/gsl.py
+@accel.njit
+def _legendre_Pl_deriv_array_nb(lmax, x, result_array, result_deriv_array):
+    """Numba kernel of gsl_sf_legendre_Pl_deriv_array's recurrences, in their operations and order.
+
+    Parameters: lmax >= 0; x in [-1, 1]; result_array, result_deriv_array [>= lmax+1], written at 0..lmax.
+    Returns: nothing.
+    """
+    result_array[0] = 1.0
+    result_deriv_array[0] = 0.0
+    if lmax >= 1:
+        result_array[1] = x
+        result_deriv_array[1] = 1.0
+        p_prev = 1.0
+        p = x
+        dp = 1.0
+        for ell in range(1, lmax):
+            dp = x * dp + (ell + 1) * p
+            p_prev, p = p, ((2 * ell + 1) * x * p - ell * p_prev) / (ell + 1)
+            result_array[ell+1] = p
+            result_deriv_array[ell+1] = dp

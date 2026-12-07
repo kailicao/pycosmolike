@@ -2,6 +2,7 @@
 with its times (one thread; setup, first vector, then ROUNDS vectors each recomputing every cosmology cache).
 
 Usage: python oo_bench.py <repo> legacy|model <out.npy> [ref.npy] [rounds]
+The `legacy` mode needs the tree the branches `main` and `legacy` were split from; on `main` it stops.
 """
 import json
 import os
@@ -29,7 +30,7 @@ PARAMS2.update({f"roman_PM{i}": 0.1*i for i in range(1, 9)})
 
 t0 = time.perf_counter()
 if which == "legacy":
-    from pycosmolike.legacy.cosmolike import generic_interface as gi
+    from pycosmolike._cosmolike.cosmolike import generic_interface as gi
     ci = driver.load("py")
     driver.initialize(ci, driver.read_dataset(FOLDER, DATASET))
 
@@ -49,7 +50,7 @@ else:
         like.apply()
         mask = like.mask
     except ImportError:  # Before the likelihood's family: the legacy IP's mask.
-        from pycosmolike.legacy.cosmolike import generic_interface as gi
+        from pycosmolike._cosmolike.cosmolike import generic_interface as gi
         mask = gi.IP.get_instance().get_mask_2()
     tables = dict(np.load(CAMB))
 

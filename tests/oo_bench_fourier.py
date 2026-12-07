@@ -2,6 +2,7 @@
 tests/fourier_project.py), from the legacy path or the new classes, with times and chi2.
 
 Usage: python oo_bench_fourier.py <repo> legacy|model <camb.npz> <limber_gs> <limber_gg> <out.npy> [ref.npy] [rounds]
+The `legacy` mode needs the tree the branches `main` and `legacy` were split from; on `main` it stops.
 """
 import json
 import os
@@ -22,7 +23,7 @@ import fourier_project as fp  # noqa: E402
 
 PARAMS = json.load(open(os.path.join(repo, "tests/params/dc1_fourier_ml.json")))
 t0 = time.perf_counter()
-from pycosmolike.legacy.cosmolike import generic_interface as gi  # noqa: E402
+from pycosmolike._cosmolike.cosmolike import generic_interface as gi  # noqa: E402
 if which == "legacy":
     ci = fp.load("py")
     fp.initialize(ci, driver.read_dataset(fp.FOLDER, fp.DATASET), lgs, lgg)

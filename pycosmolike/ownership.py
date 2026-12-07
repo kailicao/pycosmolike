@@ -7,8 +7,8 @@ holds : Whether a token is still the active owner's.
 
 Notes
 -----
-While the families run on the legacy translation (`pycosmolike.legacy`), every `Model` writes its state into the same
-global structures, and `Model.from_config` resets them (`initial_setup`), so a second setup in a process silently
+While the families run on the legacy translation (`pycosmolike._cosmolike`), every `Model` writes its state into the
+same global structures, and `Model.from_config` resets them (`initial_setup`), so a second setup in a process silently
 changes what the first model's next vector reads (one active `Model` per process; README, The object-oriented
 package). Each setup claims the globals here; a model whose token is no longer the active one raises instead of
 computing (`Model.activate` sets it up again). Legacy code that resets the globals by itself (the legacy driver,

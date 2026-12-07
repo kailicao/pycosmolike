@@ -1,8 +1,9 @@
 """Interpolation, spline coefficients, and the lane-ordered sum.
 
-Copied from the legacy translation's Numba kernels (pycosmolike/legacy/cosmolike/, the module named above each), in
-their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The legacy
-modules keep their own copies, the translation's reference.
+From the translation's Numba kernels (the `legacy` branch's pycosmolike/legacy/cosmolike/, the module named above each),
+in their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The
+translation's modules in `_cosmolike/` import them from here; the `legacy` branch keeps its own copies beside their
+plain loops, the reference.
 
 """
 
@@ -76,3 +77,33 @@ def _simd_array_sum_nb(a, n):
         result += a[q]
         q += 1
     return result
+
+
+# From pycosmolike/legacy/cosmolike/basics.py
+@accel.njit
+def _detect_uniform_segments_nb(x, n, rtol, max_seg, start, length, xmin, inv_dx):
+    """Numba kernel of detect_uniform_segments' walk, in its operations. Returns the number of segments, or -1 at
+    any of its error conditions (the caller then runs the plain loop, which reports it), the outputs then partly
+    written, as the plain loop leaves them before it stops."""
+    if n < 2:
+        return -1
+    nseg = 0
+    begin = 0
+    dx = x[1] - x[0]
+    if dx <= 0.0:
+        return -1
+    for i in range(1, n):
+        d = x[i+1] - x[i] if (i < n - 1) else dx
+        if d <= 0.0:
+            return -1
+        if (i == n - 1) or (math.fabs(d - dx) > rtol * math.fabs(dx)):
+            if nseg >= max_seg:
+                return -1
+            start[nseg] = begin
+            length[nseg] = n - begin if (i == n - 1) else i - begin + 1
+            xmin[nseg] = x[begin]
+            inv_dx[nseg] = 1.0 / dx
+            nseg += 1
+            begin = i
+            dx = d
+    return nseg

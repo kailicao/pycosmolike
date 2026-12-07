@@ -21,7 +21,7 @@ apart is counted in its own row. Overloads loaded from Numba's disk cache carry 
 an empty cache (NUMBA_CACHE_DIR pointing at a fresh folder, the default here: --fresh-cache).
 
   python scripts/numba_audit.py --package pyrec --out audit.md -m pyrec.main NML1 NML2
-  python scripts/numba_audit.py --package pycosmolike --out audit.md --script tests/fourier_dv.py ARGS
+  python scripts/numba_audit.py --package pycosmolike --out audit.md --script drivers/roman_datavector.py ARGS
 
 Functions
 ---------

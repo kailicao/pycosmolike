@@ -18,7 +18,10 @@ model) or from today's `.dataset` file, and the cosmology's tables from one of t
   `cosmology.TablesProvider`), as the tests do with saved CAMB tables.
 
 The nuisance parameters are the model's (`<prefix><name><bin>`, the yaml's `tracers.param_prefix`), declared as this
-likelihood's input parameters in the run's `params` block; the log-likelihood is -chi^2/2.
+likelihood's input parameters in the run's `params` block; the log-likelihood is -chi^2/2. As in cocoa_roman_real,
+the likelihood can add baryonic principal components to the theory vector (`use_baryon_pca`), take the one-loop tables
+from Python's FAST-PT (`tracers.IA_code` 1), and multiply the nonlinear P(k, z) by a theory block's baryonic
+suppression (`external_baryon_suppression`, with "camb" tables).
 
 """
 
@@ -44,10 +47,16 @@ class CobayaTables(Provider):
         `z_interp_2D`, `log10k_interp_2D` at accuracy boost 1).
     provider : object
         Cobaya's provider of the current point (set by the likelihood).
+    python_fastpt, baryon_suppression : bool
+        Whether the tables include Python FAST-PT's, and whether a theory block's S(k, z) multiplies the nonlinear P
+        (both set by the likelihood).
+    log : logging.Logger or None
+        The likelihood's logger, for the suppression's warnings.
 
     Methods
     -------
     requirements : What the tables need from the theory code.
+    add_suppression : Add ln S(k, z) to the nonlinear ln P.
     tables : The tables at the current point.
 
     """
@@ -72,6 +81,9 @@ class CobayaTables(Provider):
         self.z_camb = np.concatenate((np.linspace(0, 3.0, 105, endpoint=False), np.linspace(3.0, 49.99, 35)), axis=0)
         self.log10k = np.linspace(-4.99, 2.0, int(1250 + 250*b))
         self.provider = None
+        self.python_fastpt = False
+        self.baryon_suppression = False
+        self.log = None
 
     def requirements(self) -> dict:
         """The theory code's products the tables are made of (cocoa_roman_real's `get_requirements` for CAMB): the
@@ -84,7 +96,25 @@ class CobayaTables(Provider):
             "comoving_radial_distance": {"z": self.z_1D},
             "Cl": {"tt": 0},
             "H0": None, "omegam": None, "omegab": None, "omnuh2": None,
+            **({"IA_PS": None, "bias_PS": None} if self.python_fastpt else {}),
+            **({"baryon_suppression": {"z": self.z_2D, "k": 10.0**self.log10k}} if self.baryon_suppression else {}),
         }
+
+    def add_suppression(self, lnPNL: np.array, supp: dict) -> list:
+        """Add ln S(k, z) to the flattened nonlinear ln P (z fastest), each redshift of `z_2D` that `supp` holds (a
+        dict from z to S on the k grid, as the theory block returns it); the redshifts it lacks are returned, and
+        left unsuppressed, as in cocoa_roman_real's `set_cosmo_related`.
+
+        Replaces: roman_real/likelihood/_cosmolike_prototype_base.py#_cosmolike_prototype_base.set_cosmo_related
+        (the suppression).
+        """
+        nz, missing = len(self.z_2D), []
+        for i, z in enumerate(self.z_2D):
+            if z in supp:
+                lnPNL[i::nz] += np.log(supp[z])
+            else:
+                missing.append(z)
+        return missing
 
     def tables(self) -> dict:
         """The tables at the current point: ln P in (Mpc/h)^3 on log10 k in h/Mpc and `z_2D` (z fastest), G(z) =
@@ -102,6 +132,11 @@ class CobayaTables(Provider):
         PKL = interp("delta_tot", False)
         lnPL = PKL.logP(self.z_2D, k).flatten(order="F") + np.log(h**3)
         lnPNL = interp("delta_tot", True).logP(self.z_2D, k).flatten(order="F") + np.log(h**3)
+        if self.baryon_suppression:  # Before the neutrinos' inputs, as in cocoa_roman_real.
+            missing = self.add_suppression(lnPNL, p.get_result("baryon_suppression"))
+            if missing and self.log is not None:
+                self.log.warning("baryon_suppression has no S(k) at %d redshifts of z_2D (first z=%.3f); those are "
+                                 "not suppressed", len(missing), missing[0])
         lnPL_cb = interp("delta_nonu", False).logP(self.z_2D, k).flatten(order="F") + np.log(h**3)
         zg = self.z_1D[self.z_1D <= self.z_2D[-1]]
         gk = self.GROWTH_K
@@ -110,7 +145,8 @@ class CobayaTables(Provider):
         return {"omegam": p.get_param("omegam"), "omegab": p.get_param("omegab"), "omegan2": p.get_param("omnuh2"),
                 "H0": p.get_param("H0"), "log10k_2D": self.log10k - np.log10(h), "z_2D": self.z_2D,
                 "lnP_linear": lnPL, "lnP_linear_cb": lnPL_cb, "lnP_nonlinear": lnPNL, "G": G, "z_G": zg,
-                "z_1D": self.z_1D, "chi": p.get_comoving_radial_distance(self.z_1D)*h}
+                "z_1D": self.z_1D, "chi": p.get_comoving_radial_distance(self.z_1D)*h,
+                **({"IA_PS": p.get_IA_PS(), "bias_PS": p.get_bias_PS()} if self.python_fastpt else {})}
 
 
 class CosmolikeLikelihood(_CobayaLikelihood):
@@ -127,6 +163,13 @@ class CosmolikeLikelihood(_CobayaLikelihood):
         The theory code's k_max in 1/Mpc (the data challenge's, as pycosmolike's `tests/camb_inputs.py`).
     force : bool, default: False
         Recompute every product at every point (for timing).
+    use_baryon_pca : bool, default: False
+        Add the baryonic principal components of the configuration's `likelihood.baryon_pca_file` to the theory
+        vector, with the amplitudes `<prefix>BARYON_Q1` to `Q4` (sets `likelihood.use_baryon_pca`).
+    external_baryon_suppression : bool, default: False
+        Multiply the nonlinear P(k, z) by S(k, z) = P_baryons/P_dark-matter-only from a theory block that provides
+        `baryon_suppression` (with "camb" tables only); the baryonic principal components are then not added, as in
+        cocoa_roman_real.
 
     """
 
@@ -134,6 +177,8 @@ class CosmolikeLikelihood(_CobayaLikelihood):
     cosmology_tables: str = "camb"
     kmax_boltzmann: float = 5.0
     force: bool = False
+    use_baryon_pca: bool = False
+    external_baryon_suppression: bool = False
 
     def initialize(self) -> None:
         if not self.config:
@@ -145,10 +190,18 @@ class CosmolikeLikelihood(_CobayaLikelihood):
             self.cfg = Config.from_dataset(os.path.dirname(path), os.path.basename(path))
         else:
             self.cfg = Config.from_yaml(path)
+        if self.use_baryon_pca:
+            self.cfg.likelihood.update({"use_baryon_pca": True})
         self.model = Model.from_config(self.cfg)
         self.like = Likelihood.from_config(self.cfg, self.model.layout)
         self.like.apply()
         self.cobaya_tables = CobayaTables(self.kmax_boltzmann) if self.cosmology_tables == "camb" else None
+        if self.external_baryon_suppression and self.cobaya_tables is None:
+            raise ValueError("CosmolikeLikelihood.external_baryon_suppression needs cosmology_tables: camb")
+        if self.cobaya_tables is not None:
+            self.cobaya_tables.python_fastpt = self.model.sources.IA_code == 1
+            self.cobaya_tables.baryon_suppression = bool(self.external_baryon_suppression)
+            self.cobaya_tables.log = self.log
         self.theory_vector = None
 
     def get_requirements(self) -> dict:
@@ -168,4 +221,7 @@ class CosmolikeLikelihood(_CobayaLikelihood):
         self.model.activate()
         self.model.update(params, tables, force=self.force)
         self.theory_vector = self.model.compute_data_vector(self.like.mask)
+        if self.like.baryon_pcs is not None and not self.external_baryon_suppression:  # The principal components.
+            Q = self.like.baryon_amplitudes(params, self.model.cfg.tracers.param_prefix)
+            self.theory_vector = self.like.add_baryon_pcs(self.theory_vector, Q)
         return -0.5*self.like.chi2(self.theory_vector)

@@ -10,6 +10,7 @@ Usage, one process each, then the comparison:
     python oo_cache_paths.py <repo> model <folder>
     python oo_cache_paths.py <repo> fresh <folder>
     python oo_cache_paths.py <repo> compare <folder>   (prints PASS or the failures; exit status 1 on a failure)
+The `legacy` mode needs the tree the branches `main` and `legacy` were split from; on `main` it stops.
 """
 import json
 import os

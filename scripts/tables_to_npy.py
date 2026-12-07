@@ -5,7 +5,7 @@ A setup on the NPY path (PYCOSMOLIKE_IO=npy) reads each table from its binary co
 (`PYCOSMOLIKE_TABLES`, default ``~/.cache/pycosmolike/tables``), and writes the copy itself when it is missing, so
 this script is optional: It does the conversion ahead of a timed run, or after a table or read_table has changed.
 Each argument is a text table or a `.dataset` file, whose tables (data_file, cov_file, mask_file, nz_lens_file,
-nz_source_file, beside it) are taken; each table is read by generic_interface.read_table, as a setup reads it.
+nz_source_file, beside it) are taken; each table is read by npyio.read_table, as a setup reads it.
 
   python scripts/tables_to_npy.py DC1/dc1.dataset           # write the copies that are missing
   python scripts/tables_to_npy.py DC1/dc1.dataset --check   # parse the text again; compare with the copies bit for bit
@@ -74,10 +74,9 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
 
     from pycosmolike import npyio
-    from pycosmolike.legacy.cosmolike import generic_interface
     npyio.set_io_mode("check" if args.check else "npy")
     for path in tables(args.files):
-        generic_interface.read_table(path)
+        npyio.read_table(path)
 
     print(f"tables folder: {npyio.tables_dir()}")
     if args.check:

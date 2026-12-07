@@ -11,7 +11,7 @@ kmax_boltzmann 20, NLA, IA_redshift_evolution 3, ggl_exclude [[7,0],[7,1]]).
 
 pycosmolike has no translation of this project's interface.cpp; "py" runs the same calls on the
 translation of the real-space interface, with the three Fourier bindings above replaced by direct
-calls of the translated core templates (pycosmolike.legacy.cosmolike.generic_interface).
+calls of the translated core templates (pycosmolike._cosmolike.cosmolike.generic_interface).
 
 Usage:
   python fourier_project.py camb <params.json> <out.npz> [kmax_boltzmann] [pk_z_refinement]
@@ -108,7 +108,7 @@ def load(which):
         sys.path.insert(0, os.path.join(driver.BUILD, "fourier", "c-" + which[2:]))
         return driver._wrap(importlib.import_module("cosmolike_roman_fourier_interface"))
     ci = driver.load("py")
-    from pycosmolike.legacy.cosmolike import generic_interface as gi
+    from pycosmolike._cosmolike.cosmolike import generic_interface as gi
     ORD = np.array([0, 1, 2], dtype=np.int32)
     d = dict(vars(ci))
     # interface.cpp lines 184-191: init_binning binds init_binning_fourier.

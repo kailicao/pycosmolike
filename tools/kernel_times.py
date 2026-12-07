@@ -1,7 +1,7 @@
 """Where the steady-state vector's time goes, by compiled kernel: every Numba dispatcher that the package's modules
 hold as an attribute is wrapped with a timer (calls from Python only; a kernel called by another kernel counts
-inside it), then N forced vectors run through the translation's interface, as tests/driver.py drives it (real space, DC1
-at the Fisher paper's maximum-likelihood point). Needs the challenge's dataset (dc1_real/) and the saved CAMB tables
+inside it), then N forced vectors run through the new classes (real space, DC1 at the Fisher paper's
+maximum-likelihood point). Needs the challenge's dataset (dc1_real/) and the saved CAMB tables
 (camb_dc1_real_ml.npz, from tests/camb_inputs.py) in the build folder.
 
 Usage: python kernel_times.py <repo> <out.txt> [rounds]
@@ -26,17 +26,19 @@ FOLDER, DATASET = os.path.join(B, "dc1_real"), "dc1.dataset"
 CAMB = os.path.join(B, "camb_dc1_real_ml.npz")
 PARAMS = json.load(open(os.path.join(repo, "tests/params/dc1_real_ml.json")))
 
-from pycosmolike.legacy.cosmolike import generic_interface as gi  # noqa: E402
+from pycosmolike.config import Config  # noqa: E402
+from pycosmolike.likelihood import Likelihood  # noqa: E402
+from pycosmolike.model import Model  # noqa: E402
 
-ci = driver.load("py")
-driver.initialize(ci, driver.read_dataset(FOLDER, DATASET))
+cfg = Config.from_dataset(FOLDER, DATASET)
+model = Model.from_config(cfg)
+like = Likelihood.from_config(cfg, model.layout)
+tables = dict(np.load(CAMB))
 
 
 def point(force):
-    gi.force_cache_update_test = int(force)
-    driver.set_params(ci, CAMB, PARAMS)
-    gi.force_cache_update_test = 0
-    return np.array(ci.compute_data_vector_masked())
+    model.update(PARAMS, tables, force=force)
+    return model.compute_data_vector(like.mask)
 
 
 point(False)

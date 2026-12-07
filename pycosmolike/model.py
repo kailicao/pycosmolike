@@ -6,7 +6,7 @@ Model : One point: `Model.from_config(cfg)` once per run, then `model.update(par
 
 Notes
 -----
-While the families run on the legacy translation (`pycosmolike.legacy`), they share CosmoLike's global
+While the families run on the legacy translation (`pycosmolike._cosmolike`), they share CosmoLike's global
 structures, so only one `Model` is active in a process at a time: `from_config` resets the globals
 (`initial_setup`) and every family then writes its state into them, in the order of the likelihood's
 `initialize` (cocoa_roman_real's `likelihood/_cosmolike_prototype_base.py`), which the legacy caches depend on.
@@ -90,8 +90,8 @@ class Model:
 
     def _setup(self) -> None:
         """The setup, in the order of the likelihood's `initialize` (the legacy caches depend on it)."""
-        from pycosmolike.legacy import log
-        from pycosmolike.legacy.cosmolike import generic_interface as gi
+        from pycosmolike.numerics import log
+        from pycosmolike._cosmolike.cosmolike import generic_interface as gi
         cfg = self.cfg
         self._token = ownership.claim()  # First: from here on, an earlier model's globals are gone.
         settings.set_cosmolike_version(cfg.accuracy.cosmolike_version)  # For the legacy translation's readers.
@@ -121,7 +121,8 @@ class Model:
             The sampled parameters by name (the nuisance parameters `<prefix><name><bin>`, as in the yaml).
         tables : dict or Provider
             A provider, or its tables (CAMB's, in the likelihood's grids and units): `omegam`, `omegab`, `omegan2`,
-            `H0`, `log10k_2D`, `z_2D`, `lnP_linear`, `lnP_linear_cb`, `lnP_nonlinear`, `G`, `z_G`, `z_1D`, `chi`.
+            `H0`, `log10k_2D`, `z_2D`, `lnP_linear`, `lnP_linear_cb`, `lnP_nonlinear`, `G`, `z_G`, `z_1D`, `chi`;
+            with `tracers.IA_code` 1, also `IA_PS` and `bias_PS` (Python FAST-PT's tables).
         force : bool, default: False
             Recompute every product even where the inputs did not change (for timing).
 
@@ -130,6 +131,11 @@ class Model:
         provider = tables if isinstance(tables, Provider) else TablesProvider(tables)
         self._last = (dict(params), provider)
         self.cosmology.update(provider, force=force)
+        if self.sources.IA_code == 1:  # The one-loop tables from Python's FAST-PT, after the cosmology (its units).
+            t = self.cosmology.last_tables
+            if "IA_PS" not in t or "bias_PS" not in t:
+                raise ValueError("Model.update: tracers.IA_code 1 needs the tables IA_PS and bias_PS")
+            self.cosmology.one_loop.set_python_tables(t["IA_PS"], t["bias_PS"])
         self.sources.update(params, force=force)
         self.lenses.update(params, force=force)
 

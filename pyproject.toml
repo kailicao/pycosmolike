@@ -5,16 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pycosmolike"
 version = "0.0.1"
-description = "CosmoLike in Python: a translation in the current structure, as scaffolding for a new design"
+description = "CosmoLike in Python: an object-oriented version, covering the Roman data challenge's data vectors and covariance"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.13"  # math.fma, for the C's fma
-dependencies = ["numpy", "scipy"]
+dependencies = ["numpy", "scipy", "numba", "llvmlite"]  # Numba: the compiled kernels (kernels/, numerics/accel.py)
 
 [project.optional-dependencies]
-accel = ["numba", "llvmlite"]  # the covariance's compiled kernels (legacy/accel.py)
-hdf5 = ["h5py"]  # legacy/hdf5.py, for HDF5 inputs
 yaml = ["pyyaml"]  # Config.from_yaml
 
 [tool.setuptools.packages.find]

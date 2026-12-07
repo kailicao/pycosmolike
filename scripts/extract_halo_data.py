@@ -1,4 +1,4 @@
-"""Extract the large coefficient tables of cosmolike/halo.c into pycosmolike/legacy/cosmolike/halo_data.py.
+"""Extract the large coefficient tables of cosmolike/halo.c into pycosmolike/halo/halomodel_data.py.
 
 Usage, from the folder that holds this repository and the checkout of cocoa-cosmolike-core:
     python3 pycosmolike/scripts/extract_halo_data.py
@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 
 SOURCE = Path("cocoa-cosmolike-core/cosmolike/halo.c")
-OUT = Path("pycosmolike/pycosmolike/legacy/cosmolike/halo_data.py")
+OUT = Path("pycosmolike/pycosmolike/halo/halomodel_data.py")
 TABLES = ["IA_R_S_NUM", "IA_R_C_NUM"]
 
 

@@ -1,0 +1,197 @@
+"""The radial weight functions (line-of-sight kernels) of the Limber integrals: lensing, galaxies, magnification, RSD,
+CMB lensing, and Compton-y.
+
+Translates cosmolike/radial_weights.h and cosmolike/radial_weights.c (cocoa-cosmolike-core 3ab49b0). The header
+declares every function here except W2_kappa; its two commented-out cluster kernels (radial_weights.h lines 29-30),
+W_mag_cluster and W_cluster, have no Python.
+"""
+
+import math
+
+from pycosmolike._cosmolike.cosmolike import structs
+from pycosmolike.cosmology import background as cosmo3D
+from pycosmolike.survey import redshift as redshift_spline
+from pycosmolike.numerics import log
+
+
+# ---------------------------------------------------------------------------
+# Lensing convergence projection kernel for source tomographic bin nz.
+#
+#   W_kappa(a, nz) = 1.5 * Omega_m * (H0/c)^2 * fK(chi(a))/a * g_tomo(a, nz)
+#
+# where g_tomo is the cumulative lensing efficiency of the source n(z)
+# (see redshift_spline.c). Distances are in c/H0 units, so (H0/c)^2 = 1
+# and the code prefactor reduces to 1.5*Omega_m.
+# ---------------------------------------------------------------------------
+def W_kappa(a: float, fK: float, nz: int) -> float:
+    """The convergence kernel of source bin nz, 1.5 Omega_m fK/a g_tomo(a, nz) (Krause & Eifler 2017, Eq. 7).
+
+    Translates: cosmolike/radial_weights.c#W_kappa (3ab49b0)
+
+    a: scale factor, 0 < a < 1; fK: f_K(chi(a)) in c/H0 units; nz: source bin (0 .. shear_nbin-1).
+    Returns the convergence kernel value at (a, nz).
+    """
+    # Range checks (C lines 34-41).
+    if not (a > 0) or not (a < 1):
+        log.log_fatal("a>0 and a<1 not true")
+        raise SystemExit(1)
+    if nz < 0 or nz > structs.redshift.shear_nbin - 1:
+        log.log_fatal("invalid bin input ni = %d", nz)
+        raise SystemExit(1)
+
+    # The kernel (C line 42).
+    return (1.5*structs.cosmology.Omega_m*fK/a) * redshift_spline.g_tomo(a, nz)
+
+
+# ---------------------------------------------------------------------------
+# Magnification convergence kernel for lens tomographic bin nz.
+#
+#   W_mag(a, nz) = 1.5 * Omega_m * fK(chi(a))/a * g_lens(a, nz)
+#
+# Same convergence prefactor as W_kappa, with the lensing efficiency
+# g_lens integrated over the lens-sample n(z): the magnified galaxies are
+# the lenses of bin nz. The magnification bias amplitude (gbmag) is
+# applied by the callers, not here. Distances in c/H0 units.
+# ---------------------------------------------------------------------------
+def W_mag(a: float, fK: float, nz: int) -> float:
+    """The magnification kernel of lens bin nz, 1.5 Omega_m fK/a g_lens(a, nz); the callers apply bmag.
+
+    Translates: cosmolike/radial_weights.c#W_mag (3ab49b0)
+
+    a: scale factor, 0 < a < 1; fK: f_K(chi(a)) in c/H0 units; nz: lens bin (0 .. clustering_nbin-1).
+    Returns the magnification kernel value at (a, nz).
+    """
+    # Range checks (C lines 99-106).
+    if not (a > 0) or not (a < 1):
+        log.log_fatal("a>0 and a<1 not true")
+        raise SystemExit(1)
+    if nz < 0 or nz > structs.redshift.clustering_nbin - 1:
+        log.log_fatal("invalid bin input ni = %d", nz)
+        raise SystemExit(1)
+
+    # The kernel (C line 107).
+    return (1.5 * structs.cosmology.Omega_m * fK / a) * redshift_spline.g_lens(a, nz)
+
+
+# ---------------------------------------------------------------------------
+# Radial galaxy density kernel for lens tomographic bin ni.
+#
+#   W_gal(a, ni) = n_i(z(a)) * dz/dchi = nz_lens_photoz(1/a - 1, ni) * H/H0
+#
+# The hoverh0 factor converts the normalized redshift distribution into a
+# distribution in comoving distance (chi in c/H0 units gives dz/dchi =
+# H(z)/H0). Galaxy bias is applied by the callers, not here.
+# ---------------------------------------------------------------------------
+def W_gal(a: float, ni: int, hoverh0: float) -> float:
+    """The lens bin's density per unit comoving distance, nz_lens_photoz(1/a - 1, ni) H/H0.
+
+    Translates: cosmolike/radial_weights.c#W_gal (3ab49b0)
+
+    a: scale factor, 0 < a < 1; ni: lens bin (0 .. clustering_nbin-1); hoverh0: H(a)/H0, supplied by the caller.
+    Returns n_i(chi(a)), the lens density per unit comoving distance.
+    """
+    # Range checks (C lines 128-133).
+    if not (a > 0) or not (a < 1):
+        log.log_fatal("a>0 and a<1 not true"); raise SystemExit(1)
+    if ni < 0 or ni > structs.redshift.clustering_nbin - 1:
+        log.log_fatal("invalid bin input ni = %d", ni); raise SystemExit(1)
+
+    # The kernel (C lines 134-135).
+    z = 1. / a - 1
+    return redshift_spline.nz_lens_photoz(z, ni) * hoverh0
+
+
+# ---------------------------------------------------------------------------
+# Radial galaxy density kernel for source tomographic bin ni.
+#
+#   W_source(a, ni) = n_i(z(a)) * dz/dchi
+#                   = nz_source_photoz(1/a - 1, ni) * H/H0
+#
+# Same construction as W_gal with the source photo-z distribution; it
+# enters the intrinsic alignment and source-clustering terms.
+# ---------------------------------------------------------------------------
+def W_source(a: float, ni: int, hoverh0: float) -> float:
+    """The source bin's density per unit comoving distance, nz_source_photoz(1/a - 1, ni) H/H0 (for IA terms).
+
+    Translates: cosmolike/radial_weights.c#W_source (3ab49b0)
+
+    a: scale factor, 0 < a < 1; ni: source bin (0 .. shear_nbin-1); hoverh0: H(a)/H0, supplied by the caller.
+    Returns n_i(chi(a)), the source density per unit comoving distance.
+    """
+    # Range checks (C lines 157-162).
+    if not (a > 0) or not (a < 1):
+        log.log_fatal("a>0 and a<1 not true"); raise SystemExit(1)
+    if ni < 0 or ni > structs.redshift.shear_nbin - 1:
+        log.log_fatal("invalid bin input ni = %d", ni); raise SystemExit(1)
+
+    # The kernel (C lines 163-164).
+    z = 1.0 / a - 1.0
+    return redshift_spline.nz_source_photoz(z, ni) * hoverh0
+
+
+# ---------------------------------------------------------------------------
+# Logarithmic growth rate at scale factor a.
+#
+#   f_rsd(a) = f_growth(z = 1/a - 1) = dln D / dln a
+#
+# Thin wrapper converting a to redshift for the RSD kernel below.
+# ---------------------------------------------------------------------------
+def f_rsd(a: float) -> float:
+    """The growth rate f = dln D/dln a at z = 1/a - 1.
+
+    Translates: cosmolike/radial_weights.c#f_rsd (3ab49b0)
+
+    a: scale factor, 0 < a < 1. Returns the linear growth rate f(z(a)) (dimensionless).
+    """
+    # Range check (C lines 182-184).
+    if not (a > 0) or not (a < 1):
+        log.log_fatal("a>0 and a<1 not true"); raise SystemExit(1)
+
+    # The growth rate (C lines 185-186).
+    z = 1.0 / a - 1.0
+    return cosmo3D.f_growth(z)
+
+
+# ---------------------------------------------------------------------------
+# Linear redshift-space distortion kernel for lens tomographic bin ni.
+#
+# Limber RSD correction to the galaxy density kernel, combining the
+# growth-weighted density f * n_i * H/H0 at two line-of-sight points:
+#
+#   W_RSD = (1 + 8*l)/(2*l + 1)^2 * n_i(z(a0)) * (H/H0)(a0) * f_rsd(a0)
+#         - 4/(2*l + 3) * sqrt((2*l + 1)/(2*l + 3))
+#              * n_i(z(a1)) * (H/H0)(a1) * f_rsd(a1)
+#
+# with n_i = nz_lens_photoz. The Limber callers pass l = ell + 0.5 (a
+# half-integer) and the scale factors of the two Bessel-peak points,
+# a0 = a(chi) at chi = l/k and a1 = a(chi') at chi' = (l + 1)/k.
+# ---------------------------------------------------------------------------
+def W_RSD(l: float, a0: float, a1: float, ni: int) -> float:
+    """The Limber RSD kernel of lens bin ni (Fang et al. 2020a, Eq. 4.4), from two line-of-sight points.
+
+    Translates: cosmolike/radial_weights.c#W_RSD (3ab49b0)
+
+    l: multipole argument of the RSD prefactors (callers pass ell + 0.5); a0, a1: scale factors of the two evaluation
+    points, each in (0, 1); ni: lens bin (0 .. clustering_nbin-1). Returns the RSD kernel value.
+    """
+    # Range checks (C lines 214-222).
+    if not (a0 > 0) or not (a0 < 1):
+        log.log_fatal("a>0 and a<1 not true"); raise SystemExit(1)
+    if not (a1 > 0) or not (a1 < 1):
+        log.log_fatal("a>0 and a<1 not true"); raise SystemExit(1)
+    if ni < 0 or ni > structs.redshift.clustering_nbin - 1:
+        log.log_fatal("invalid bin input ni = %d", ni); raise SystemExit(1)
+
+    # The two terms (C lines 223-229).
+    # `cosmolike/radial_weights.c`, suspected bug 1: the prefactors take l = ell + 1/2, where Fang et al.
+    # (2020a, Eq. 4.4) take the integer ell.
+    w = (1 + 8. * l) / ((2. * l + 1.) * (2. * l + 1.)) * \
+        redshift_spline.nz_lens_photoz(1. / a0 - 1., ni) * cosmo3D.hoverh0(a0) * f_rsd(a0)
+
+    w -= 4. / (2 * l + 3.) * math.sqrt((2 * l + 1.) / (2 * l + 3.)) * \
+        redshift_spline.nz_lens_photoz(1./a1 - 1., ni) * cosmo3D.hoverh0(a1) * f_rsd(a1)
+
+    return w
+
+
+    #                            units = [c/H0]^2 / [G(M_solar/h)^2/(c/H0)]

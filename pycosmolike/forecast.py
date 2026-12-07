@@ -40,7 +40,7 @@ def covariance_from_forecast(settings: dict, project: str) -> Covariance:
     `compute_data_vector` raises until its `activate` sets it up again.
     `Covariance.compute` re-activates the forecast's model in the same way if another took the globals meanwhile.
 
-    Replaces: the covariance runner's `initialize_forecast`.
+    Outside the mapped code, it replaces the covariance runner's `initialize_forecast`.
     """
     cfg = Covariance.config_from_forecast(settings, project)
     for f in (cfg.survey.lens_nz_file, cfg.survey.source_nz_file):

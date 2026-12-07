@@ -1,4 +1,4 @@
-"""Extract the table tab_d1d3 of cosmolike/pt_cfastpt.h into pycosmolike/legacy/cosmolike/pt_cfastpt_data.py.
+"""Extract the table tab_d1d3 of cosmolike/pt_cfastpt.h into pycosmolike/cosmology/oneloop_data.py.
 
 Usage, from the folder that holds this repository and the checkout of cocoa-cosmolike-core:
     python3 pycosmolike/scripts/extract_pt_cfastpt_data.py
@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 
 SOURCE = Path("cocoa-cosmolike-core/cosmolike/pt_cfastpt.h")
-OUT = Path("pycosmolike/pycosmolike/legacy/cosmolike/pt_cfastpt_data.py")
+OUT = Path("pycosmolike/pycosmolike/cosmology/oneloop_data.py")
 NAME = "tab_d1d3"
 N = 800
 

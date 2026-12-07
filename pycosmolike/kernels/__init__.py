@@ -10,16 +10,22 @@ nonlimber : The non-Limber engines' radial kernels and sums.
 legendre : The real-space operators and the Legendre sums.
 fftlog : FFTLog's two phases (the non-Limber engines' transforms).
 linalg : The inverse covariance's masks and fill.
+tables : The tables' reader (the fields of a text table).
+halo : The halo model (mass function, bias, concentration, NFW profile) and the halo-model covariance's terms.
+covariance : The covariance's spectra, windows, Gaussian terms, operators, non-Limber and FFTLog steps, and assembly.
 
 Notes
 -----
-Copied from the legacy translation's kernels in their operations, so that the classes no longer reach into the
-legacy modules for their numerics; the decorators and the fused multiply-add are `kernels/_accel.py`'s (the legacy
-`accel.py`'s options), and only the complex functions that follow CPython's and NumPy's code are still imported from
-the legacy `accel.py` (`_accel.py` says why). The plain loops and the allocators are still the legacy ones.
+The package's compiled numerics, all of them: the classes and the translation's code in `pycosmolike/_cosmolike/` import
+them from here (the `legacy` branch keeps each kernel beside its plain loop). The decorators and the fused multiply-add
+are `kernels/_accel.py`'s (the options of `numerics/accel.py`), and only the complex functions that follow CPython's
+and NumPy's code are still imported from `numerics/accel.py` (`_accel.py` says why). The allocators are the
+translation's.
 
 """
 
-from pycosmolike.kernels import background, fftlog, legendre, limber, linalg, nonlimber, splines, tracers
+from pycosmolike.kernels import (background, covariance, fftlog, halo, legendre, limber, linalg, nonlimber, splines,
+                                 tables, tracers)
 
-__all__ = ["background", "fftlog", "legendre", "limber", "linalg", "nonlimber", "splines", "tracers"]
+__all__ = ["background", "covariance", "fftlog", "halo", "legendre", "limber", "linalg", "nonlimber", "splines",
+           "tables", "tracers"]

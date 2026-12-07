@@ -103,7 +103,7 @@ def load(which):
         sys.path.insert(0, os.path.join(BUILD, "c-" + which[2:]))
         return _wrap(importlib.import_module("cosmolike_roman_real_interface"))
     sys.path.insert(0, REPO)
-    from pycosmolike.legacy.roman_real.interface import interface
+    from pycosmolike._cosmolike.roman_real.interface import interface
     m = {}
     interface.PYBIND11_MODULE(m)
     return _wrap(m)  # a pybind11 module or submodule is a dict in the translation: give it attributes

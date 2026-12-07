@@ -43,8 +43,10 @@ class DataVector:
     -------
     compute : The vector.
 
-    Replaces: cosmolike/generic_interface.hpp#cosmolike_interface::compute_Mx2pt_N_masked, `compute_X_N_masked`,
-    `add_calib_and_set_mask_X_N`, and `compute_add_calib_and_set_mask_Mx2pt_N` (3x2pt, P = 1).
+    Replaces: cosmolike/generic_interface.hpp#cosmolike_interface::compute_Mx2pt_N_masked,
+    cosmolike/generic_interface.hpp#cosmolike_interface::compute_X_N_masked,
+    cosmolike/generic_interface.hpp#cosmolike_interface::add_calib_and_set_mask_X_N,
+    cosmolike/generic_interface.hpp#cosmolike_interface::compute_add_calib_and_set_mask_Mx2pt_N (3x2pt, P = 1).
 
     """
 
@@ -102,8 +104,8 @@ class DataVector:
         """The Fourier-space vector: C_EE (below `lmax_shear`; 0 above it where the mask keeps it, CosmoLike's
         known limitation), C_gs, and C_gg at the bands' centers, with the calibration factors and no point mass.
 
-        Replaces: `compute_X_N_masked` and `add_calib_and_set_mask_X_N` of cosmolike/generic_interface.hpp with
-        N = 1.
+        Replaces: cosmolike/generic_interface.hpp#cosmolike_interface::compute_X_N_masked (with N = 1),
+        cosmolike/generic_interface.hpp#cosmolike_interface::add_calib_and_set_mask_X_N (with N = 1).
         """
         layout, two_point = self.model.layout, self.model.two_point
         nl, ell = layout.nbins, layout.ell
@@ -144,7 +146,8 @@ class DataVector:
         pair, in the same operations and order, so that each entry is the same double.
 
         """
-        from pycosmolike.legacy.cosmolike import cosmo3D, redshift_spline
+        from pycosmolike.survey import redshift as redshift_spline
+        from pycosmolike.cosmology import background as cosmo3D
         lenses, theta = self.model.lenses, self.model.layout.theta
         out = np.zeros((len(self.model.layout.ggl_pairs), theta.size))
         tt = theta*theta

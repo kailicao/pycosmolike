@@ -1,4 +1,4 @@
-"""The covariance from the new class (Covariance) against tests/cov_run.py's legacy path, bit for bit, at COV_LOW.
+"""The covariance from the new class (Covariance) against a reference archive, bit for bit, at COV_LOW.
 
 Usage: python oo_cov.py <repo> <out.npz> <ref.npz>   (run with COV_LOW=1, from the repository's tests/)
 COV_MODEL=1 builds the forecast's survey as a Model (pycosmolike.forecast.covariance_from_forecast).

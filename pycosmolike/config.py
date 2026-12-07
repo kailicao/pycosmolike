@@ -17,6 +17,12 @@ the yaml entry it comes from where there is one, so that today's files map onto 
 import copy
 import os
 
+import numpy as np
+
+from pycosmolike.constants import (MAX_SIZE_ARRAYS, NODES_COARSE, NODES_DENSE, NUKS_M, NUKS_N, RANGE_MAX, RANGE_MIN,
+                                   UKS_M_LNC1D, UKS_M_LNC2D, UKS_M_LNY, UKS_M_LNZ, UKS_M_W, UKS_N_LNC, UKS_N_LNZ)
+from pycosmolike.numerics.helpers import RandomNumber
+
 
 class Section:
     """The settings of one family: attributes with defaults; an unknown key raises `ValueError`.
@@ -82,7 +88,9 @@ class Config:
     twopoint : Section
         `adopt_limber_gs`, `adopt_limber_gg` (0: non-Limber below LMAX_NOLIMBER; 1: Limber everywhere).
     likelihood : Section
-        `data_file`, `cov_file`, `mask_file`.
+        `data_file`, `cov_file`, `mask_file`, `use_baryon_pca` (default False), and `baryon_pca_file` (the baryonic
+        principal components, one row per entry of the vector and one column per component, added to the theory
+        vector when `use_baryon_pca` is true, as cocoa_roman_real's option of that name).
 
     Class Methods
     -------------
@@ -112,7 +120,8 @@ class Config:
                     "include_HOD_GX": 0, "include_halo_IA": 0, "param_prefix": "roman_",
                     "lens_photoz_param": "DZ_S"},
         "twopoint": {"adopt_limber_gs": 0, "adopt_limber_gg": 0},
-        "likelihood": {"data_file": "", "cov_file": "", "mask_file": ""},
+        "likelihood": {"data_file": "", "cov_file": "", "mask_file": "", "use_baryon_pca": False,
+                       "baryon_pca_file": ""},
     }  # Roman's real-space choices for DC1 (combo_3x2pt.yaml, EXAMPLE_MCMC.yaml).
 
     def __init__(self) -> None:
@@ -210,7 +219,8 @@ class Config:
             "survey": {"lens_nz_file": d["nz_lens_file"], "lens_ntomo": int(d["lens_ntomo"]),
                        "source_nz_file": d["nz_source_file"], "source_ntomo": int(d["source_ntomo"])},
             "layout": layout,
-            "likelihood": {"data_file": d["data_file"], "cov_file": d["cov_file"], "mask_file": d["mask_file"]},
+            "likelihood": {"data_file": d["data_file"], "cov_file": d["cov_file"], "mask_file": d["mask_file"],
+                           "baryon_pca_file": d.get("baryon_pca_file", "")},
         })
         cfg._absolute(folder)
         for name, values in sections.items():
@@ -220,7 +230,8 @@ class Config:
     def _absolute(self, folder: str) -> None:
         """Make the file names absolute, taken from `folder`."""
         for section, key in (("survey", "lens_nz_file"), ("survey", "source_nz_file"), ("likelihood", "data_file"),
-                             ("likelihood", "cov_file"), ("likelihood", "mask_file")):
+                             ("likelihood", "cov_file"), ("likelihood", "mask_file"),
+                             ("likelihood", "baryon_pca_file")):
             value = getattr(getattr(self, section), key)
             if value and not os.path.isabs(value):
                 setattr(getattr(self, section), key, os.path.join(folder, value))
@@ -261,7 +272,7 @@ class Config:
 
         """
         import math
-        from pycosmolike.legacy.cosmolike import structs
+        from pycosmolike._cosmolike.cosmolike import structs
         a = self.accuracy
         b = float(a.accuracy_boost)
         if not b > 0:
@@ -302,24 +313,26 @@ class Config:
     def apply_accuracy(self) -> None:
         """Write the accuracy section into the legacy globals (`Ntable`, with a new cache key).
 
-        Replaces: the `init_fpt_internal_boost`, `init_nonlimber_accuracy_boost`, `init_ntable_lmax`, and
-        `init_accuracy_boost` of cosmolike/generic_interface.cpp.
+        Replaces: cosmolike/generic_interface.cpp#cosmolike_interface::init_fpt_internal_boost,
+        cosmolike/generic_interface.cpp#cosmolike_interface::init_nonlimber_accuracy_boost,
+        cosmolike/generic_interface.cpp#cosmolike_interface::init_ntable_lmax,
+        cosmolike/generic_interface.cpp#cosmolike_interface::init_accuracy_boost.
         """
-        from pycosmolike.legacy.cosmolike import generic_interface as gi
-        from pycosmolike.legacy.cosmolike import structs
+        from pycosmolike._cosmolike.cosmolike import generic_interface as gi
+        from pycosmolike._cosmolike.cosmolike import structs
         values = self.ntable()
         for key, value in values.items():
             if isinstance(key, tuple):
                 getattr(structs.Ntable, key[0])[key[1]] = value
             else:
                 setattr(structs.Ntable, key, value)
-        structs.Ntable.random = gi.RandomNumber.get_instance().get()
+        structs.Ntable.random = RandomNumber.get_instance().get()
         self._apply_legacy_baselines()
 
     def _apply_legacy_baselines(self) -> None:
         """The first-call baselines the legacy `init_accuracy_boost` and `init_nonlimber_accuracy_boost` keep, so that
         a later legacy call (the covariance layer reapplies the boost) scales the same baselines as the C would."""
-        from pycosmolike.legacy.cosmolike import generic_interface as gi
+        from pycosmolike._cosmolike.cosmolike import generic_interface as gi
         cache = gi._init_accuracy_boost_cache
         cache[0] = self.N_A_DC1 if self.is_dc1() else self.N_A
         cache[1] = (self.N_ELL_DC1 if self.is_dc1() else self.N_ELL)[0]
@@ -335,3 +348,189 @@ class Config:
         gi._init_accuracy_boost_fptcache = float(self.accuracy.fpt_internal_boost)
         gi.nl_nchi_base = self.NL_NCHI
         gi.nl_accuracy_boost = float(self.accuracy.accuracy_boost)
+
+# =====================================================================================================================
+# The accuracy grids and fixed ranges: the structures lim and Ntab of structs.h, their global instances limits and
+# Ntable, and reset_Ntable_struct of structs.c, moved here unchanged (their comments give the C lines).
+# =====================================================================================================================
+
+class lim:
+    """Fixed ranges: a_min, the k range, the non-Limber multipole limit, and the halo-model ranges.
+
+    Translates: cosmolike/structs.h#lim (3ab49b0)
+    """
+
+    def __init__(self) -> None:
+        # Fields (C lines 31-50).
+        self.a_min: float = 0.0
+        self.a_min_hm: float = 0.0
+        self.k_cH0: np.ndarray = np.zeros(2)  # k range [RANGE_MIN, RANGE_MAX] in units of H0/c
+
+        self.LMIN_tab: int = 0
+        self.LMAX_NOLIMBER: int = 0
+        # HALO MODEL
+        self.halo_m: np.ndarray = np.zeros(2)  # halo.c mass range [RANGE_MIN, RANGE_MAX] (M_sun/h)
+        self.halo_sigma_min: float = 0.0  # sigma-table floor, including covariance tail
+        self.halo_uks_c: np.ndarray = np.zeros(2)  # u_KS concentration range [RANGE_MIN, RANGE_MAX]; queries outside
+        #                                            are clamped to it (u_KS: future_port_unfinished/halo_tsz.c, not
+        #                                            compiled)
+
+
+class Ntab:
+    """The sizes of CosmoLike's internal grids and its accuracy switches.
+
+    Translates: cosmolike/structs.h#Ntab (3ab49b0)
+    """
+
+    def __init__(self) -> None:
+        # CACHE VARIABLES (C lines 69-74).
+        self.random: int = 0  # uint64_t
+
+        # CONTROL NUM POINTS ON COSMOLIKE TABLES (C lines 75-99).
+        self.LMAX: int = 0  # Cosmo2d: lmax used to compute 2D correlation function
+        self.N_a: int = 0
+        self.N_k_lin: int = 0
+        self.N_k_nlin: int = 0
+        self.N_ell: np.ndarray = np.zeros(2, dtype=np.int32)  # [NODES_DENSE] ell nodes of the C_l tables;
+        #   [NODES_COARSE] coarse exact-quadrature ell nodes of the C_ss, C_gs, C_gk and C_ks tables, cubic-spline
+        #   upsampled to the dense ones; 0 = exact (C_gg always exact: BAO wiggles)
+        self.Ntheta: int = 0
+        self.N_M: np.ndarray = np.zeros(2, dtype=np.int32)  # [NODES_DENSE] ln M nodes of the sigma^2(M) halo-model
+        #   table over limits.halo_m (sigma2_fields_build in cosmo3D.c adds lower-mass nodes at the same spacing); no
+        #   table reads [NODES_COARSE], although structs.c, init_ntable_nm_internal and the accuracy boost still set it
+        self.NL_Nell_block: int = 0  # Cosmo2D - NL = NonLimber
+        self.NL_Nchi: int = 0  # Cosmo2D - NL = NonLimber
+        self.NL_Nchi_boost: float = 0.0  # NL_Nchi multiplier on top of the accuracy boost
+        #                                  (init_nonlimber_accuracy_boost; 1 = none)
+
+        # THETA RANGE ON REAL SPACE CORRELATION FUNCTIONS (C lines 100-105).
+        self.vt: np.ndarray = np.zeros(2)  # theta range [RANGE_MIN, RANGE_MAX] (radians)
+
+        # CONTROL NUM POINTS EVALUATED ON COSMOLIKE INTEGRALS (C lines 106-111).
+        self.high_def_integration: int = 0
+
+        # CONTROL NUM POINTS EVALUATED ON LIMBER DERIVATIVES (C lines 112-122).
+        self.dCX_dlnk_nlnk: np.ndarray = np.zeros(2, dtype=np.int32)  # [NODES_DENSE] ln k nodes of the dC_X/dlnk
+        #   scale-cut tables; [NODES_COARSE] their coarse exact ln k nodes (the ell axis pairs with
+        #   N_ell[NODES_COARSE]; bicubic upsampled); 0 = exact (ln k carries the BAO wiggles)
+        self.dCX_dlnk_k: np.ndarray = np.zeros(2)  # k range [RANGE_MIN, RANGE_MAX] of the dC_X/dlnk tables
+
+        # CONTROL NUM POINTS EVALUATED BY FASPT (C lines 123-128).
+        self.FPTboost: int = 0
+
+        # HALO MODEL (C lines 129-154).
+        self.halo_uks_n: np.ndarray = np.zeros(NUKS_N, dtype=np.int32)  # u_KS coarse nodes (not compiled; boosted);
+        #                                                                  slots UKS_N_* (above Ntab)
+        self.halo_nfw_n: int = 0  # u_nfw_c dense ln t nodes (halo.c; boosted)
+        self.halo_spline_pad: int = 0  # exact coarse nodes beyond each end of every halo.c coarse -> dense spline
+        #                                (tinker_alpha, coarse ln k of p_gm/p_gg; the u_KS axes)
+        self.halo_uks_m: np.ndarray = np.zeros(NUKS_M, dtype=np.int32)  # u_KS dense refinement factors; slots UKS_M_*
+        # mass-function table sizes, one entry per like.halo_model[0] option (HMF_TINKER_2010: the tinker_alpha
+        # normalization table)
+        self.halo_hmf_n: np.ndarray = np.zeros((2, MAX_SIZE_ARRAYS), dtype=np.int32)  # [NODES_COARSE] exact aa nodes
+        #   on [0.25, 1]; [NODES_DENSE] dense aa lookup nodes
+        self.halo_nm: int = 0  # spectra GL mass nodes at high_def_integration 0 (x2 at 1, x4 at 2, then 1024, GSL's
+        #                        largest tabulated rule, from 3 on; not boosted)
+        self.halo_nk_step: int = 0  # p_gm/p_gg coarse ln k step at high_def_integration 0 (halved per rung, down to
+        #                             exact; not boosted)
+        self.halo_na_lens: int = 0  # p_gm/p_gg a nodes per lens bin (boosted)
+        self.halo_ia_lmax: int = 0  # halo-model IA: highest multipole (2, 4 or 6)
+        self.halo_ia_na: int = 0  # halo-model IA tables: a nodes over the source range (boosted)
+
+        # n(z) fin-sampling (C lines 155-165).
+        self.nz_fine_sampling_factor: int = 0
+        self.photoz_histogram_akima: int = 0  # 0: midpoint, 1: histogram + Akima
+        self.photoz_histogram_akima_factor: int = 0  # 3, 5 or 7, independent of accuracy
+        self.photoz_interpolation_type: int = 0  # 0: cspline, 1: linear, 2+: steffen (see basics.c: malloc_gsl_interp)
+        self.photoz_zmid_convention: int = 0  # 0: n(z) z column = Z_LOW (left bin edges); 1: Z_MID (sample points)
+        self.FPT_internal_accuracy_boost: float = 0.0  # C-FAST-PT convolution grid / output grid (pt_cfastpt.c)
+
+
+limits = lim()
+limits.a_min = 1.0/(1.0 + 40.0)    # a_min (z = 40, needed for CMB lensing)
+limits.k_cH0[:] = [2.e-2, 3.e+6]   # k range in units of H0/c
+limits.LMIN_tab = 20               # LMIN_tab
+limits.LMAX_NOLIMBER = 150         # LMAX_NOLIMBER
+limits.halo_m[:] = [1.0e+4, 1.0e+17]  # halo.c mass range (M_sun/h)
+limits.halo_sigma_min = 1.0e-40    # sigma coverage, not the HOD mass cutoff
+limits.halo_uks_c[:] = [0.05, 100.0]  # u_KS concentration range (not compiled; queries outside are clamped to it)
+
+Ntable = Ntab()
+
+
+def reset_Ntable_struct() -> None:
+    """Set every grid size and accuracy setting of `Ntable` to its baseline.
+
+    Translates: cosmolike/structs.c#reset_Ntable_struct (3ab49b0)
+
+    No parameters; returns nothing.
+    """
+    # Imported here, not at the top: every module imports structs, and halo imports it too.
+    from pycosmolike.halo import halomodel as halo
+
+    # Table sizes; multiples of 8 (cache line; OpenMP Core usually set to 4/8; AVX2) (C lines 254-260).
+    Ntable.LMAX = 100000
+    Ntable.random = 0  # 0.0 in C, stored as uint64_t
+    Ntable.N_a = 256  # N_a
+    Ntable.N_k_lin = 512  # N_k_lin
+    Ntable.N_k_nlin = 512  # N_k_nlin
+    Ntable.N_ell[NODES_DENSE] = 512  # N_ell
+    Ntable.N_ell[NODES_COARSE] = 192  # ss/gs table coarse grid; 0 = exact N_ell
+    # Not in the C: settings.cosmolike_version "dc1" restores the June 2025 table sizes, 300 scale factors and 350 ell
+    # nodes, every ell node exact (core dad0eed, "Squash merge with dev - version 4.0," Aug 25, 2025, made them 225
+    # and 300; 279910e, "Cosmo2d 50% faster on 3x2pt," May 9, 2026, 256 and 512; a3d19e2, Sep 28, 2026, added the
+    # coarse ss/gs grid).
+    from pycosmolike import settings
+    if settings.is_dc1():
+        Ntable.N_a = 300
+        Ntable.N_ell[NODES_DENSE] = 350
+        Ntable.N_ell[NODES_COARSE] = 0
+
+    # Ntheta and the sigma^2(M) nodes (C lines 261-269).
+    # Ntheta: number of real-space angular bins (init_binning_real_space sets it); cosmo2D.c's real-space projections
+    # and set_bin_average in basics.c read it, contrary to the trailing note on the next line
+    Ntable.Ntheta = 256  # N_theta (not used by cosmo2d)
+    Ntable.N_M[NODES_DENSE] = 1024  # N_M, M = mass (Halo Model)
+    # N_M[NODES_COARSE]: no table reads this slot (structs.h); the FFTLog variance of cosmo3D.c fills every
+    # N_M[NODES_DENSE] node itself, so the trailing note on the next line does not apply
+    Ntable.N_M[NODES_COARSE] = 192  # coarse sigma^2(M) nodes (upsampled to N_M)
+
+    # Halo model (C lines 270-286).
+    Ntable.halo_uks_n[UKS_N_LNC] = 40  # u_KS coarse ln c nodes (u_KS not compiled)
+    Ntable.halo_uks_n[UKS_N_LNZ] = 64  # u_KS coarse ln z nodes (u_KS not compiled)
+    Ntable.halo_nfw_n = 131072  # u_nfw_c exact dense ln t nodes (halo.c)
+    Ntable.halo_spline_pad = 6  # halo.c coarse spline padding nodes
+    Ntable.halo_uks_m[UKS_M_LNC2D] = 12  # u_KS dense refinement: ln c (2D)
+    Ntable.halo_uks_m[UKS_M_W] = 32  # u_KS dense refinement: w
+    Ntable.halo_uks_m[UKS_M_LNZ] = 16  # u_KS dense refinement: ln z
+    Ntable.halo_uks_m[UKS_M_LNY] = 115  # u_KS dense refinement: ln y
+    Ntable.halo_uks_m[UKS_M_LNC1D] = 70  # u_KS dense refinement: ln c (1D)
+    Ntable.halo_hmf_n[NODES_COARSE, halo.HMF_TINKER_2010] = 128  # tinker_alpha exact aa
+    Ntable.halo_hmf_n[NODES_DENSE, halo.HMF_TINKER_2010] = 4096  # tinker_alpha dense aa
+    Ntable.halo_nm = 64  # spectra mass nodes at hdi 0: chi2 ladder in the skill file (floor: 64)
+    Ntable.halo_nk_step = 4  # p_gm/p_gg coarse ln k step at hdi 0
+    Ntable.halo_na_lens = 51  # p_gm/p_gg a nodes per lens bin
+    Ntable.halo_ia_lmax = 6  # halo IA multipoles: F21's l <= 6
+    Ntable.halo_ia_na = 51  # halo IA a nodes over the source range
+
+    # Non-Limber, integration, FAST-PT, and dC_X/dlnk settings (C lines 287-296).
+    Ntable.NL_Nchi = 512  # Cosmo2D - NL = NonLimber (NL_Nchi)
+    Ntable.NL_Nchi_boost = 1.0  # init_nonlimber_accuracy_boost
+    Ntable.high_def_integration = 0
+    Ntable.FPTboost = 0
+    Ntable.dCX_dlnk_nlnk[NODES_DENSE] = 256
+    Ntable.dCX_dlnk_k[RANGE_MIN] = 1.e-5
+    Ntable.dCX_dlnk_k[RANGE_MAX] = 1.e2
+    Ntable.dCX_dlnk_nlnk[NODES_COARSE] = 128  # half the dCX grid: measured response error <= what the retired fixed
+    # quadrature imposed (max |dRF| 5.9e-3, medians ~1e-6) at 2x the refill; 0 = exact
+
+    # n(z) reconstruction and C-FAST-PT grid (C lines 297-306).
+    Ntable.nz_fine_sampling_factor = 5  # nz fine-sampling (to ensure uniform points)
+    Ntable.photoz_histogram_akima = 0  # preserve the original reconstruction by default
+    # The preparation factor selects a model, independently of accuracy.
+    Ntable.photoz_histogram_akima_factor = 3
+    Ntable.photoz_interpolation_type = 0  # 0: cspline, 1: linear, 2+: steffen
+    Ntable.photoz_zmid_convention = 0  # 0: z column = Z_LOW (left edges); 1: Z_MID (points)
+    # C-FAST-PT convolution grid / output grid. 0.5 is converged: an lsst_y1 scan measured delta^T C^-1 delta <= 1e-9
+    # vs the single-grid path for values down to 0.27, and 1.0 recovers that path exactly
+    Ntable.FPT_internal_accuracy_boost = 0.5

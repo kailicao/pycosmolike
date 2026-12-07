@@ -1,8 +1,9 @@
 """The tracers' windows, n(z), lensing efficiencies, alignment amplitudes, and bias.
 
-Copied from the legacy translation's Numba kernels (pycosmolike/legacy/cosmolike/, the module named above each), in
-their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The legacy
-modules keep their own copies, the translation's reference.
+From the translation's Numba kernels (the `legacy` branch's pycosmolike/legacy/cosmolike/, the module named above each),
+in their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The
+translation's modules in `_cosmolike/` import them from here; the `legacy` branch keeps its own copies beside their
+plain loops, the reference.
 
 """
 

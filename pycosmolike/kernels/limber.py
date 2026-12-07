@@ -1,9 +1,10 @@
 """The Limber integrals at the quadrature nodes: weights, P at the nodes, the sums, the RSD kernel, and the tables'
 fills.
 
-Copied from the legacy translation's Numba kernels (pycosmolike/legacy/cosmolike/, the module named above each), in
-their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The legacy
-modules keep their own copies, the translation's reference.
+From the translation's Numba kernels (the `legacy` branch's pycosmolike/legacy/cosmolike/, the module named above each),
+in their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The
+translation's modules in `_cosmolike/` import them from here; the `legacy` branch keeps its own copies beside their
+plain loops, the reference.
 
 """
 
@@ -19,6 +20,7 @@ from pycosmolike.kernels.tracers import (_IA_A1_Z1_nb, _IA_A2_Z1_nb, _IA_BTA_Z1_
                                          _W_RSD_point_nb, _W_gal_nb,
                                          _W_kappa_nb, _W_mag_nb,
                                          _W_source_nb, _gb1_nb, _gbmag_nb)
+from pycosmolike.kernels.background import (_chi_all_nb, _norm_growfac_all_nb)
 
 CN_A = 0  # cosmo2D.py's CN_A
 CN_FK = 2  # cosmo2D.py's CN_FK
@@ -130,6 +132,7 @@ def _limber_p_nodes_nb(nbin, npts, cn, lx, nell, pivot, apiv, invgf2, args, out)
     t10 = np.empty(nell)
     t11 = np.empty(nell)
     ln = np.empty(nell)
+    bits = np.empty(nell, dtype=np.int64)
     for zl in range(nbin):
         for p in range(npts[zl]):
             fK = cn[zl, CN_FK, p]
@@ -157,14 +160,15 @@ def _limber_p_nodes_nb(nbin, npts, cn, lx, nell, pivot, apiv, invgf2, args, out)
                          + (1-dx)*dy * t01[i]
                          + dx*(1-dy) * t10[i]
                          + dx*dy * t11[i])
+            accel.exp_row(ln, bits)
             if pivot:
                 gf = cn[zl, CN_GROWFAC, p]
                 f = gf*gf*invgf2[zl]
                 for i in range(nell):
-                    out[zl, i, p] = f*(math.exp(ln[i]) / c3)
+                    out[zl, i, p] = f*(ln[i] / c3)
             else:
                 for i in range(nell):
-                    out[zl, i, p] = math.exp(ln[i]) / c3
+                    out[zl, i, p] = ln[i] / c3
 
 
 # From pycosmolike/legacy/cosmolike/cosmo2D.py
@@ -716,3 +720,74 @@ def _C_gg_tomo_limber_rsd_nb(nbin, nell, npts, cn, lx, rsd, chi_a_min, WRSD, mas
                 w -= 4. / (2 * ell + 3.) * math.sqrt((2 * ell + 1.) / (2 * ell + 3.)) * n1[q] * h1[q] * f1[q]
                 WRSD[zl, i, idx[q]] = w
     return True
+
+
+# From pycosmolike/legacy/cosmolike/cosmo2D.py
+@accel.njit
+def _create_cosmo_nodes_nb(amin, amax, n, x, w, chi_args, G_args, out):
+    """Numba kernel of create_cosmo_nodes's loop over the nodes, in its operations (gsl_integration_glfixed_point's,
+    chi_all's, growfac's, and hoverh0v2's, through their twins).
+
+    Parameters: amin, amax; n; x, w: the rule's non-negative half (the GSL table's x, w); chi_args, G_args:
+        cosmo3D.chi_args(), cosmo3D.f_growth_args(); out [CN_NPARAMS][n], written.
+    Returns: nothing.
+    """
+    m = (n + 1)//2
+    half = n//2
+    A = 0.5*(amax - amin)
+    B = 0.5*(amax + amin)
+    for p in range(n):
+        if p < half:
+            k = m - 1 - p
+            node = -x[k]
+        else:
+            k = p - half
+            node = x[k]
+        a = B + A*node
+        out[CN_A, p] = a
+        out[CN_WT, p] = A*w[k]
+        chi, dchida = _chi_all_nb(a, chi_args)
+        out[CN_FK, p] = chi
+        out[CN_GROWFAC, p] = _norm_growfac_all_nb(a, True, G_args)[0]
+        out[CN_HOVERH0, p] = 1.0/((a*a)*dchida)
+        out[CN_DCHIDA, p] = dchida
+
+
+@accel.njit
+def _limber_fill_interp_nb(ntab, tab0, tab1, out0, out1, lmin, lmax, ln_ell, a, inv_dx, n):
+    """Numba kernel of limber_fill_interp's two loops, in their operations and order: the vector loop lane by lane,
+    as simde.py's intrinsics compute it (the max and min of the instructions, truncation to int32, one rounding in
+    the fused multiply-add), then the scalar tail.
+
+    Parameters: ntab (1 or 2); tab0, tab1: the tables [n] (tab1 read only when ntab is 2); out0, out1: the outputs,
+        written at lmin..lmax-1; lmin, lmax, ln_ell, a, inv_dx, n: as limber_fill_interp's.
+    Returns: nothing.
+    """
+    vmax_idx = float(n - 2)
+    l = lmin
+    while l <= lmax - 4:
+        for j in range(4):
+            vr = (ln_ell[l + j] - a) * inv_dx
+            vi = math.floor(vr)
+            m = vi if vi > 0.0 else 0.0  # simde_mm256_max_pd(vi, 0)
+            vicdb = m if m < vmax_idx else vmax_idx  # simde_mm256_min_pd(., n - 2)
+            vt = vr - vicdb
+            vic = int(vicdb)  # simde_mm256_cvttpd_epi32: whole numbers in [0, n - 2]
+            v0 = tab0[vic]
+            v1 = tab0[vic + 1]
+            out0[l + j] = accel.fma(vt, v1 - v0, v0)
+            if ntab == 2:
+                v0 = tab1[vic]
+                v1 = tab1[vic + 1]
+                out1[l + j] = accel.fma(vt, v1 - v0, v0)
+        l += 4
+
+    while l < lmax:
+        r = (ln_ell[l] - a) * inv_dx
+        i = int(math.floor(r))
+        ic = 0 if i < 0 else (n - 2 if i >= n - 1 else i)
+        t = r - ic
+        out0[l] = tab0[ic] + t * (tab0[ic + 1] - tab0[ic])
+        if ntab == 2:
+            out1[l] = tab1[ic] + t * (tab1[ic + 1] - tab1[ic])
+        l += 1

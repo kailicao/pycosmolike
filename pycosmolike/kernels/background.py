@@ -1,12 +1,15 @@
 """The cosmology's interpolators (chi, a(chi), D and f, P(k, a)), the growth rate, the Limber nodes.
 
-Copied from the legacy translation's Numba kernels (pycosmolike/legacy/cosmolike/, the module named above each), in
-their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The legacy
-modules keep their own copies, the translation's reference.
+From the translation's Numba kernels (the `legacy` branch's pycosmolike/legacy/cosmolike/, the module named above each),
+in their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The
+translation's modules in `_cosmolike/` import them from here; the `legacy` branch keeps its own copies beside their
+plain loops, the reference.
 
 """
 
 import math
+
+import numpy as np
 
 from pycosmolike.kernels import _accel as accel
 
@@ -301,3 +304,195 @@ def _nodes_nb(lower, upper, n, x, w, chi_args, G_args, out):
             out[3, p] = _norm_growfac_all_nb(a, True, G_args)[0]
             out[4, p] = 1.0/((a*a)*dchida)
             out[5, p] = dchida
+
+
+# From pycosmolike/legacy/cosmolike/cosmo3D.py
+def sigma2_spline_coeffs(values: np.ndarray, count: int, spacing: float, coeff: np.ndarray,
+                         scratch: np.ndarray) -> None:
+    """The natural cubic spline's C_j = S''(x_j)/2 on a uniform grid, by forward elimination and back substitution.
+
+    Translates: cosmolike/cosmo3D.c#sigma2_spline_coeffs (3ab49b0)
+
+    values: y_j on the uniform lnR grid, including extra end nodes (function on a uniform grid); count: number of
+    radial nodes; spacing: h = delta lnR; coeff: output C_j = S''(x_j)/2 (half the second derivative), length count;
+    scratch: temporary reciprocal diagonal entries (elimination multipliers), length count.
+    Returns nothing; fills coeff and overwrites scratch. Both arrays are supplied by the caller, so this function
+    allocates no memory. Parallel callers must provide a separate pair for each thread.
+    """
+    rhs_scale = 3.0/(spacing*spacing)
+
+    # Left natural boundary and forward elimination of the lower diagonal (C lines 1436-1444).
+    coeff[0] = 0.0
+    scratch[0] = 0.0
+    for node in range(1, count-1):
+        rhs = rhs_scale*(values[node-1] - 2.0*values[node]
+                         + values[node+1])
+        scratch[node] = 1.0/(4.0 - scratch[node-1])
+        coeff[node] = (rhs - coeff[node-1])*scratch[node]
+
+    # Right natural boundary, then solve for the remaining coefficients (C lines 1446-1451).
+    coeff[count-1] = 0.0
+
+    for node in range(count-2, 0, -1):
+        coeff[node] -= scratch[node]*coeff[node+1]
+
+
+_sigma2_spline_coeffs_nb = accel.njit_inline(sigma2_spline_coeffs)
+
+
+# From pycosmolike/legacy/cosmolike/cosmo3D.py
+@accel.njit
+def _set_chi_bucket_index_nb(x, nz, idx):
+    """Numba kernel of set_chi_bucket_index's two loops, in their operations: the check that chi(z) increases, then
+    the bracket of each bucket's lower edge, written into idx [2 nz]. Returns (True, dx), or (False, 0) where chi(z)
+    does not increase (the caller then runs the plain loop, which reports it)."""
+    for j in range(nz-1):
+        if not (x[j] < x[j+1]):
+            return False, 0.0
+    nb = 2*nz
+    dx = (x[nz-1] - x[0])/(float(nb))
+    j = 0
+    for b in range(nb):
+        lo = x[0] + b*dx
+        while j < nz-2 and x[j+1] <= lo:
+            j += 1
+        idx[b] = j
+    return True, dx
+
+
+@accel.njit
+def _p_at_a_nb(table, nk, nz, j, dy, log10k_min, inv_dx, coverH0, k, n, out):
+    """Numba kernel of the loops of p_lin_at_a and p_nonlin_at_a (without baryons), which are the same: the
+    bilinear read of ln P in (log10 k, z) at the fixed z cell j, dy, for n wavenumbers, in the plain loop's
+    operations and order.
+
+    Parameters: table, the ln P table [nk+1][nz+1] (its last row the z nodes, last column the log10 k nodes);
+        nk, nz; j, dy: the z cell and its fraction; log10k_min, inv_dx: the uniform log10 k grid; coverH0;
+        k [n] in (c/H0)^-1; n; out [n], written.
+    Returns: nothing.
+    """
+    for m in range(n):
+        log10k = math.log10(k[m] / coverH0)
+        i = int((log10k - log10k_min) * inv_dx)
+        if i < 0:
+            i = 0
+        if i > nk - 2:
+            i = nk - 2
+        xi = table[i, nz]
+        xi1 = table[i+1, nz]
+        dx = (log10k - xi) / (xi1 - xi)
+        out_lnP = ((1-dx)*(1-dy) * table[i, j]
+                   + (1-dx)*dy * table[i, j+1]
+                   + dx*(1-dy) * table[i+1, j]
+                   + dx*dy * table[i+1, j+1])
+        out[m] = math.exp(out_lnP) / (coverH0 * coverH0 * coverH0)
+
+
+@accel.njit
+def _sigma2_fields_input_nb(power, nk, lower, fraction_z, first, ninput, lnkin, dlnk, bias, input):
+    """Numba kernel of sigma2_fields_build's step 3a (the FFT input at one scale factor, zero-padded), in the plain
+    loop's operations.
+
+    Parameters: power, the ln P table [nk+1][nz+1]; nk, lower, fraction_z, first, ninput, lnkin, dlnk, bias: as
+        there; input [nfft], written.
+    Returns: nothing.
+    """
+    for node in range(ninput):
+        source = node+first
+        bracket = int(min(max(float(source), 0.0), float(nk-2)))
+        left = (power[bracket, lower]
+                + fraction_z*(power[bracket, lower+1]-power[bracket, lower]))
+        right = (power[bracket+1, lower]
+                 + fraction_z*(power[bracket+1, lower+1]-power[bracket+1, lower]))
+        lnP = left+(source-bracket)*(right-left)
+        lnk = lnkin+node*dlnk
+        input[node] = math.exp(lnP+(3.0-bias)*lnk)/(2.0*math.pi*math.pi)
+    for node in range(ninput, input.shape[0]):
+        input[node] = 0.0
+
+
+@accel.njit
+def _sigma2_fields_product_nb(forward, kernel, nmode, product):
+    """Numba kernel of sigma2_fields_build's product of the forward FFT and one Mellin kernel (step 3b), in the
+    plain loop's operations.
+
+    Parameters: forward, kernel [>=nmode][2] (real, imaginary); nmode = nfft/2+1; product [>=nmode][2], written.
+    Returns: nothing.
+    """
+    for mode in range(nmode):
+        real_kernel = kernel[mode, 0]
+        imag_kernel = kernel[mode, 1]
+        real_product = (forward[mode, 0]*real_kernel
+                        + forward[mode, 1]*imag_kernel)
+        imag_product = (forward[mode, 0]*imag_kernel
+                        - forward[mode, 1]*real_kernel)
+        product[mode, 0] = real_product
+        product[mode, 1] = imag_product
+
+
+@accel.njit
+def _sigma2_fields_rows_nb(radial, derivative, nradial, lnR0, dlnk, nfft, bias, a, padding, nmass, dlnm, coeff,
+                           scratch, variance, slope):
+    """Numba kernel of sigma2_fields_build's steps 3c-3d at one scale factor (normalization, the mass slope, and
+    the splines resampled at the mass nodes), with sigma2_spline_coeffs compiled in, in the plain loops' operations.
+
+    Parameters: radial, derivative [>=nradial], the inverse FFTs, overwritten; nradial, lnR0 (this field's), dlnk,
+        nfft, bias, a, padding, nmass, dlnm: as there; coeff, scratch [nradial], work; variance, slope [nmass],
+        written.
+    Returns: True, or False on a nonpositive variance (the plain loop's fatal error).
+    """
+    for node in range(nradial):
+        lnR = lnR0+node*dlnk
+        if not (radial[node] > 0.0):
+            return False
+        derivative[node] /= 6.0*radial[node]
+        radial[node] = math.log(radial[node]/nfft)-bias*lnR-2.0*math.log(a)
+    for quantity in range(2):
+        values = radial
+        output = variance
+        if quantity == 1:
+            values = derivative
+            output = slope
+        _sigma2_spline_coeffs_nb(values, nradial, dlnk, coeff, scratch)
+        for mass in range(nmass):
+            position = padding+mass*dlnm/(3.0*dlnk)
+            node = int(math.floor(position))
+            offset = (position-node)*dlnk
+            linear = ((values[node+1]-values[node])/dlnk
+                      - dlnk*(coeff[node+1]+2.0*coeff[node])/3.0)
+            cubic = (coeff[node+1]-coeff[node])/(3.0*dlnk)
+            output[mass] = values[node]+offset*(linear
+                                                + offset*(coeff[node]+offset*cubic))
+    return True
+
+
+@accel.njit
+def _sigma2_field_read_nb(values, lnm0, lnm1, dlnm, amin, da, nmass, na, M, a):
+    """Numba twin of sigma2_field_read's bilinear read (sections 1 and 3), for kernels that read the sigma tables:
+    the same clamps and operations in the same order, so the same value. The caller has checked M and a, built the
+    tables (sigma2_fields_build), and passes the selected view.
+
+    Parameters: values [na][nmass], sigma_fields_.table[quantity, field]; lnm0, lnm1, dlnm, amin, da, nmass, na,
+        the cache's grid fields; M, the mass in M_sun/h; a, the scale factor.
+    Returns: the interpolated table value.
+    """
+    lnM = math.log(M)
+    if lnM < lnm0:
+        lnM = lnm0
+    elif lnM > lnm1:
+        lnM = lnm1
+    mass_position = (lnM-lnm0)/dlnm
+    a_position = (a-amin)/da
+    mass_node = int(mass_position)
+    a_node = int(a_position)
+    if mass_node >= nmass-1:
+        mass_node = nmass-2
+    if a_node >= na-1:
+        a_node = na-2
+    mass_fraction = mass_position-mass_node
+    a_fraction = a_position-a_node
+    lower = (values[a_node, mass_node]+mass_fraction
+             * (values[a_node, mass_node+1]-values[a_node, mass_node]))
+    upper = (values[a_node+1, mass_node]+mass_fraction
+             * (values[a_node+1, mass_node+1]-values[a_node+1, mass_node]))
+    return lower+a_fraction*(upper-lower)

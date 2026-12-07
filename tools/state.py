@@ -1,5 +1,5 @@
-"""Snapshot CosmoLike's global state after the setup and one point through the translation's interface
-(tests/driver.py), or compare two snapshots (such as this branch's against one from the main branch's
+"""Snapshot CosmoLike's global state after the setup and one point through the new classes (Model, with the
+likelihood's mask applied), or compare two snapshots (such as this branch's against one from the legacy branch's
 tools/state.py). Needs dc1_real/ and camb_dc1_real_ml.npz in the build folder (tests/driver.py's BUILD).
 
 Usage: python state.py <repo> <out.pkl>
@@ -15,8 +15,8 @@ import numpy as np
 
 
 def snapshot():
-    from pycosmolike.legacy.cosmolike import generic_interface as gi
-    from pycosmolike.legacy.cosmolike import structs
+    from pycosmolike._cosmolike.cosmolike import generic_interface as gi
+    from pycosmolike._cosmolike.cosmolike import structs
     snap = {}
     for name in ("like", "cosmology", "tomo", "redshift", "survey", "pdeltaparams", "nuisance", "cmb", "limits",
                  "Ntable", "FPTbias", "FPTIA"):
@@ -59,9 +59,13 @@ import driver  # noqa: E402
 B = driver.BUILD
 FOLDER, CAMB = os.path.join(B, "dc1_real"), os.path.join(B, "camb_dc1_real_ml.npz")
 PARAMS = json.load(open(os.path.join(repo, "tests/params/dc1_real_ml.json")))
-ci = driver.load("py")
-driver.initialize(ci, driver.read_dataset(FOLDER, "dc1.dataset"))
-driver.set_params(ci, CAMB, PARAMS)
+from pycosmolike.config import Config  # noqa: E402
+from pycosmolike.model import Model  # noqa: E402
+cfg = Config.from_dataset(FOLDER, "dc1.dataset")
+m = Model.from_config(cfg)
+from pycosmolike.likelihood import Likelihood  # noqa: E402
+Likelihood.from_config(cfg, m.layout).apply()
+m.update(PARAMS, dict(np.load(CAMB)))
 snap = {}
 for k, v in snapshot().items():
     try:

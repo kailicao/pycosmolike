@@ -1,8 +1,9 @@
 """The non-Limber engines' radial kernels and sums.
 
-Copied from the legacy translation's Numba kernels (pycosmolike/legacy/cosmolike/, the module named above each), in
-their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The legacy
-modules keep their own copies, the translation's reference.
+From the translation's Numba kernels (the `legacy` branch's pycosmolike/legacy/cosmolike/, the module named above each),
+in their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The
+translation's modules in `_cosmolike/` import them from here; the `legacy` branch keeps its own copies beside their
+plain loops, the reference.
 
 """
 
@@ -197,6 +198,7 @@ def _C_cl_tomo_core_rows_nb(i, ks, kk, nchi, y, Fy, real_coverH0, bmag, apiv, in
     t10 = np.empty(nchi)
     t11 = np.empty(nchi)
     pl = np.empty(nchi)
+    bits = np.empty(nchi, dtype=np.int64)
     for k in range(ks, kk):
         ell_prefactor = k * (k + 1.)
         for q in range(nchi):
@@ -219,8 +221,7 @@ def _C_cl_tomo_core_rows_nb(i, ks, kk, nchi, y, Fy, real_coverH0, bmag, apiv, in
                      + (1-dx)*dy * t01[q]
                      + dx*(1-dy) * t10[q]
                      + dx*dy * t11[q])
-        for q in range(nchi):
-            pl[q] = math.exp(pl[q])
+        accel.exp_row(pl, bits)
         for q in range(nchi):
             ty = y[i, k, q]
             k1cH0 = ty*real_coverH0
@@ -231,3 +232,31 @@ def _C_cl_tomo_core_rows_nb(i, ks, kk, nchi, y, Fy, real_coverH0, bmag, apiv, in
     for k in range(ks, kk):
         tcl = _simd_array_sum_nb(vres[i, k], nchi)
         Cl[i, k] = tcl * dlnk * 2. / math.pi + CLnl[i, k] - CLlin[i, k]
+
+
+# From pycosmolike/legacy/cosmolike/cosmo2D.py
+@accel.njit
+def _cfftlog_ells_p2_list_nb(SIZE1, SIZE2, ks, kmax, Nx, done, act, Fy, idx):
+    """Numba kernel that lists the rows (i, j, k) _cfftlog_ells_p2_rows transforms, in the plain loop's order: every
+    row i not done, component j, and multipole k = ks..kmax-1 whose slot is active; an inactive slot's
+    Fy[i][j][k][:Nx] is set to zero instead.
+
+    Parameters: SIZE1, SIZE2, ks, kmax, Nx; done [SIZE1], act [SIZE1][SIZE2] (int64); Fy: as cfftlog_ells_p2's;
+        idx [>= SIZE1*SIZE2*(kmax-ks)][3] (int64), written.
+    Returns: the number of rows listed.
+    """
+    n = 0
+    for i in range(SIZE1):
+        if done[i] != 0:
+            continue
+        for j in range(SIZE2):
+            for k in range(ks, kmax):
+                if act[i, j] == 0:
+                    for q in range(Nx):
+                        Fy[i, j, k, q] = 0.0
+                    continue
+                idx[n, 0] = i
+                idx[n, 1] = j
+                idx[n, 2] = k
+                n += 1
+    return n

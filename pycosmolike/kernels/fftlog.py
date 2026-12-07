@@ -1,10 +1,10 @@
 """FFTLog: the non-Limber engines' transforms of the radial kernels, phase 1 (bias, pad, forward FFT, window) and
 phase 2 (the Gamma-function kernel per multipole, the inverse FFTs, the normalization).
 
-Copied from the legacy translation's `cfftlog_ells_p1` and `cfftlog_ells_p2` (pycosmolike/legacy/cosmolike/cosmo2D.py,
-their Numba path) and their kernels, in their operations, without state: the FFTW plans of the legacy code hold only
-the transforms' sizes, so the transforms are NumPy's real FFTs called as the legacy `fftw.py` calls them, and the
-window and the work arrays are built at each call.
+Copied from the translation's `cfftlog_ells_p1` and `cfftlog_ells_p2` (the `legacy` branch's
+pycosmolike/legacy/cosmolike/cosmo2D.py, their Numba path) and their kernels, in their operations, without state: the
+FFTW plans of the legacy code hold only the transforms' sizes, so the transforms are NumPy's real FFTs called as the
+legacy `fftw.py` calls them, and the window and the work arrays are built at each call.
 
 """
 

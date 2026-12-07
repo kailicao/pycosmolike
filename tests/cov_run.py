@@ -8,7 +8,7 @@ challenge's n(z) and biases, the cosmology of a parameter file). The forecast re
 neutrinos (mnu = 0), unlike the challenge (mnu = 0.06 eV).
 
 COV_LOW=1 selects LOW, a coarse setting for both codes. The Python's parallel kernels run on
-PYCOSMOLIKE_THREADS threads (pycosmolike.legacy.accel; by default accel.DEFAULT_THREADS), with Numba's
+PYCOSMOLIKE_THREADS threads (pycosmolike.numerics.accel; by default accel.DEFAULT_THREADS), with Numba's
 threading layer chosen by NUMBA_THREADING_LAYER (tbb, omp, or workqueue); the C's, on OMP_NUM_THREADS.
 
 Usage: python cov_run.py <c:VARIANT|py> <params.json> <out.npz> [rows]
@@ -72,14 +72,12 @@ def main(which, par_file, out, rows=None):
     np.savez(out, **arrays)
     threads = ""
     if which == "py":
-        from pycosmolike.legacy import accel
-        if accel.HAVE_NUMBA:
-            import numba
-            try:
-                layer = numba.threading_layer()
-            except ValueError:  # no parallel kernel ran
-                layer = "none"
-            threads = f" ({numba.get_num_threads()} threads, layer {layer})"
+        import numba
+        try:
+            layer = numba.threading_layer()
+        except ValueError:  # no parallel kernel ran
+            layer = "none"
+        threads = f" ({numba.get_num_threads()} threads, layer {layer})"
     print(f"{which}: setup {t1-t0:.1f} s, covariance {t2-t1:.1f} s{threads}; saved {sorted(arrays)} -> {out}",
           flush=True)
     os._exit(0)
