@@ -426,7 +426,9 @@ def _gaussian_matrix_cov_nb(tasks, rows, spectra, b_spectra, has_b, noise, kerne
     gaussian_wick_cov's, gaussian_project_cov's, and gaussian_noise_pair_cov's kernels inside, in the plain loop's
     operations: the tasks are split into nchunk contiguous chunks spread over the threads (accel.threads), each
     chunk with its own work arrays; each task is computed serially and writes only its own block (and its mirror),
-    so the matrix is the serial loop's on any number of threads.
+    so the matrix is the serial loop's on any number of threads. The operators are first copied once, transposed
+    ([estimator][multipole][bin], the bins padded with zeros to a multiple of 4), for the projection of every block
+    (gaussian_cov._gaussian_project_cov_transposed_nb).
 
     Parameters: tasks int [2*ntask]; rows int [nobs*3]; spectra, b_spectra [nfield*nfield][nell] (b_spectra unused
         unless has_b); noise [nfield]; kernels [(4 or 1)*nbin][nell]; ell_min, nell, nbin, nfield; fsky =
@@ -435,12 +437,17 @@ def _gaussian_matrix_cov_nb(tasks, rows, spectra, b_spectra, has_b, noise, kerne
     Returns: nothing.
     """
     ntask = tasks.shape[0]//2
+    nbin4 = (nbin + 3)//4*4
+    nprobe = kernels.shape[0]//nbin
+    transposed = np.zeros((nprobe, nell, nbin4))
+    for probe in range(nprobe):
+        for bin in range(nbin):
+            for node in range(nell):
+                transposed[probe, node, bin] = kernels[probe*nbin+bin, node]
     for chunk in accel.prange(nchunk):
         harmonics = np.empty((2, nell))
         block = np.empty((nbin, nbin))
-        weighted = np.empty((gaussian_cov._PROJECT_CHUNK, nbin))
-        right_t = np.empty((gaussian_cov._PROJECT_CHUNK, (nbin + 3)//4*4))
-        totals = np.empty((nbin, (nbin + 3)//4*4))
+        totals = np.empty((nbin, nbin4))
         for index in range(chunk*ntask//nchunk, (chunk+1)*ntask//nchunk):
             first = tasks[2*index]
             second = tasks[2*index+1]
@@ -473,9 +480,8 @@ def _gaussian_matrix_cov_nb(tasks, rows, spectra, b_spectra, has_b, noise, kerne
                 sign = 1.0 if left_probe == right_probe else -1.0
                 for ell in range(nell):
                     harmonic[ell] = harmonic[ell] + sign*harmonic_b[ell]
-            gaussian_cov._gaussian_project_cov_work_nb(kernels[left_probe*nbin:left_probe*nbin+nbin],
-                                                       kernels[right_probe*nbin:right_probe*nbin+nbin], harmonic,
-                                                       nell, weighted, right_t, totals, block)
+            gaussian_cov._gaussian_project_cov_transposed_nb(transposed[left_probe], transposed[right_probe],
+                                                             harmonic, nell, totals, block)
             if realspace:
                 for bin in range(nbin):
                     block[bin, bin] += gaussian_cov._gaussian_noise_pair_cov_nb(left_probe, right_probe, a, b, c, d,

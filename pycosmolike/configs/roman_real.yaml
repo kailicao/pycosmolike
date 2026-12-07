@@ -1,0 +1,52 @@
+# Roman's real-space 3x2pt choices for the data challenge DC1, grouped by family (pycosmolike.config.Config).
+# The keys keep the names of cocoa_roman_real's likelihood/combo_3x2pt.yaml where it has them; the values are
+# combo_3x2pt.yaml's defaults with the challenge's EXAMPLE_MCMC.yaml (NLA, IA_redshift_evolution 3, ggl_exclude).
+# File names are relative to this file's folder unless absolute; the challenge's files are not in the package, so
+# a run gives its own (Config.from_yaml(path), then cfg.survey.lens_nz_file = ..., or a copy of this file).
+
+accuracy:
+  accuracy_boost: 1.0
+  integration_accuracy: 0
+  lmax: 100000                  # real-space sums run over l < lmax
+  fpt_internal_boost: 1.0       # internal_accuracyboost
+  nonlimber_boost: 1.0          # nonlimber_accuracyboost
+
+survey:
+  lens_nz_file: challenge1.nz
+  lens_ntomo: 8
+  source_nz_file: challenge1.nz
+  source_ntomo: 8
+  photoz_histogram_akima: 0
+  photoz_histogram_akima_factor: 3
+  photoz_interpolation_type: 0
+  photoz_zmid_convention: 0
+
+layout:
+  probes: 3x2pt
+  space: real
+  n_theta: 15
+  theta_min_arcmin: 2.5
+  theta_max_arcmin: 250.0
+  ggl_exclude: [[6, 0], [7, 0], [7, 1]]
+
+cosmology:
+  linear: false                 # nonlinear power from the provider (Halofit)
+
+tracers:
+  IA_model: 0                   # NLA
+  IA_redshift_evolution: 3      # IA_REDSHIFT_EVOLUTION
+  IA_code: 0                    # C-FAST-PT
+  bias_model: [0, 0, 0, 1, 0, 0]
+  include_HOD_GX: 0
+  include_halo_IA: 0
+  param_prefix: roman_
+  lens_photoz_param: DZ_S       # the challenge ties the lens photo-z shifts to the sources'
+
+twopoint:
+  adopt_limber_gs: 0
+  adopt_limber_gg: 0
+
+likelihood:
+  data_file: challenge1.modelvector
+  cov_file: cov_dc1
+  mask_file: dc1.mask

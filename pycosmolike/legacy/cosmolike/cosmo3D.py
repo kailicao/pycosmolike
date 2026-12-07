@@ -428,6 +428,25 @@ def hoverh0v2(a: float, dchida: float) -> float:
 # set_distances calls this after every refill of cosmology.chi (always
 # serially, from Python, before any parallel region reads a_chi).
 # ---------------------------------------------------------------------------
+@accel.njit
+def _set_chi_bucket_index_nb(x, nz, idx):
+    """Numba kernel of set_chi_bucket_index's two loops, in their operations: the check that chi(z) increases, then
+    the bracket of each bucket's lower edge, written into idx [2 nz]. Returns (True, dx), or (False, 0) where chi(z)
+    does not increase (the caller then runs the plain loop, which reports it)."""
+    for j in range(nz-1):
+        if not (x[j] < x[j+1]):
+            return False, 0.0
+    nb = 2*nz
+    dx = (x[nz-1] - x[0])/(float(nb))
+    j = 0
+    for b in range(nb):
+        lo = x[0] + b*dx
+        while j < nz-2 and x[j+1] <= lo:
+            j += 1
+        idx[b] = j
+    return True, dx
+
+
 def set_chi_bucket_index() -> None:
     """Builds a_chi's bucket index of the chi column (2 chi_nz equal buckets); stops if chi(z) does not increase.
 
@@ -443,6 +462,15 @@ def set_chi_bucket_index() -> None:
     # Check that chi(z) increases strictly (C lines 326-334).
     nz = structs.cosmology.chi_nz
     x = structs.cosmology.chi[1]
+    if accel.USE_NUMBA and isinstance(x, np.ndarray):  # the Numba kernel of the two loops below (accel.py)
+        idx = np.empty(2*nz, dtype=np.int32)
+        ok, dx = _set_chi_bucket_index_nb(x, nz, idx)
+        if ok:
+            structs.cosmology.chi_bucket = idx
+            structs.cosmology.chi_bucket_min = x[0]
+            structs.cosmology.chi_bucket_inv_dx = 1.0/dx
+            structs.cosmology.chi_nbucket = 2*nz
+            return
     for j in range(nz-1):
         if not (x[j] < x[j+1]):
             log.log_fatal("chi(z) is not strictly increasing at z = %g",

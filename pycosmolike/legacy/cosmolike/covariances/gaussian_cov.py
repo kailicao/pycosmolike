@@ -124,6 +124,9 @@ def gaussian_project_cov(nleft: int, nright: int, nell: int, kernel_left: np.nda
         _gaussian_project_cov_nb(accel.rows_2d(kernel_left, nleft, nell), accel.rows_2d(kernel_right, nright, nell),
                                  np.asarray(gaussian[:nell]), nell, out)
         for row in range(nleft):
+            if isinstance(covariance[row], np.ndarray):  # the same copy by NumPy
+                covariance[row][:nright] = out[row]
+                continue
             for column in range(nright):
                 covariance[row][column] = out[row, column]
         return
@@ -313,6 +316,35 @@ def _gaussian_wick_cov_nb(ell_min, nell, fsky, cl_ac, cl_bd, cl_ad, cl_bc, noise
         mixed_ad_bc = cl_ad[node]*noise_bc + noise_ad*cl_bc[node]
         mode_count = (2.0*(ell_min + float(node)) + 1.0)*fsky
         gaussian[node] = (signal + mixed_ac_bd + mixed_ad_bc + pure_noise)/mode_count
+
+
+@accel.njit_inline
+def _gaussian_project_cov_transposed_nb(left_t, right_t, gaussian, nell, total, out):
+    """The sums of _gaussian_project_cov_work_nb from operators already transposed ([nell][nright4], the columns
+    padded with zeros to a multiple of 4), for a caller that projects many blocks from the same operators: every
+    (i, j) sum is its own chain, in increasing ell, of fma(K_left[i][ell]*G[ell], K_right[j][ell], total), the
+    weight rounded first, as in the plain loop; the chains advance together, one multipole at a time, and the
+    innermost loop, over the right columns, is one fused multiply-add per column.
+
+    Parameters: left_t, right_t [>=nell][nright4]: the operators, transposed; gaussian [nell]; nell; total
+        [>=nleft][>=nright4]: work; out [nleft][nright], written (its shape gives nleft and nright).
+    Returns: nothing.
+    """
+    nleft = out.shape[0]
+    nright = out.shape[1]
+    nright4 = right_t.shape[1]
+    for left in range(nleft):
+        for right in range(nright4):
+            total[left, right] = 0.0
+    for node in range(nell):
+        g = gaussian[node]
+        for left in range(nleft):
+            w = left_t[node, left]*g
+            for right in range(nright4):
+                total[left, right] = accel.fma(w, right_t[node, right], total[left, right])
+    for left in range(nleft):
+        for right in range(nright):
+            out[left, right] = total[left, right]
 
 
 # The estimators as plain ints, for the kernels.

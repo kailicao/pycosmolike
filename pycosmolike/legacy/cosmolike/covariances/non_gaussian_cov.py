@@ -377,6 +377,9 @@ def halo_trispectrum_cov(npoint: int, pk: np.ndarray, i11: np.ndarray, moments: 
         _halo_trispectrum_cov_nb(accel.rows_2d(pk, 2, npoint), accel.rows_2d(i11, 2, npoint),
                                  accel.rows_2d(moments, 5, npoint), accel.rows_2d(tree, 3, npoint), out)
         for role in range(5):
+            if isinstance(terms[role], np.ndarray):  # the same copy by NumPy
+                terms[role][:npoint] = out[role]
+                continue
             for point in range(npoint):
                 terms[role][point] = out[role, point]
         return

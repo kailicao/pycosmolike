@@ -81,10 +81,88 @@ def cosmo_sincos(x: float, s: float, c: float) -> tuple:
 
     x: the angle; s, c: written only (passed so that the arguments match). Returns (s, c).
     """
-    # sincos, or __sincos on macOS (header lines 36-40).
-    s = math.sin((x))
-    c = math.cos((x))
-    return (s, c)
+    # sincos, or __sincos on macOS (header lines 36-40): the C library's own routine, which can round differently
+    # from its separate sin and cos (glibc 2.34 dispatches sin and cos to FMA versions but not sincos); the Numba
+    # kernels reach the same routine, since LLVM merges a sine and a cosine of one argument into a sincos call.
+    return libm_sincos(x)
+
+
+def _load_sincos():
+    """The C library's sincos (or macOS's __sincos) through ctypes; None where neither is found."""
+    import ctypes
+    import ctypes.util
+    try:
+        libm = ctypes.CDLL(ctypes.util.find_library("m") or "libm.so.6")
+    except OSError:
+        return None
+    for name in ("sincos", "__sincos"):
+        f = getattr(libm, name, None)
+        if f is not None:
+            f.argtypes = [ctypes.c_double, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double)]
+            f.restype = None
+            s, c = ctypes.c_double(), ctypes.c_double()
+            ps, pc = ctypes.byref(s), ctypes.byref(c)
+
+            def libm_sincos(x, f=f, s=s, c=c, ps=ps, pc=pc):
+                f(x, ps, pc)
+                return (s.value, c.value)
+            return libm_sincos
+    return None
+
+
+_libm_sincos = _load_sincos()
+
+
+def libm_sincos(x: float) -> tuple:
+    """sin(x) and cos(x) from the C library's sincos, as the C and the Numba kernels compute them.
+
+    Falls back to math.sin and math.cos where the C library has no sincos. Not thread-safe (one result buffer), as
+    the plain loops that call it run on one thread. Returns (sin x, cos x).
+    """
+    if _libm_sincos is None:
+        return (math.sin(x), math.cos(x))
+    return _libm_sincos(x)
+
+
+def cexp_sincos(z: complex) -> complex:
+    """exp(z) of a finite z with the sine and cosine from libm_sincos: cmath.exp's formula (accel.cexp), as glibc's
+    cexp and the Numba kernels compute it."""
+    if z.real > accel._CM_LOG_LARGE_DOUBLE:
+        e = math.exp(z.real - 1.)
+        s, c = libm_sincos(z.imag)
+        return complex(e*c*accel._M_E, e*s*accel._M_E)
+    e = math.exp(z.real)
+    s, c = libm_sincos(z.imag)
+    return complex(e*c, e*s)
+
+
+def csin_sincos(z: complex) -> complex:
+    """sin(z) of a finite z, -i sinh(i z), with the sine and cosine from libm_sincos: cmath.sin's formula
+    (accel.csin), as glibc's csin and the Numba kernels compute it.
+
+    Where sinh or cosh overflows (|Im z| above about 711.5), cmath.sin raises OverflowError, while the C library's
+    csin returns a value with an infinite part and the C goes on (cfftlog_ells_p2's Gamma functions at accuracy
+    boosts of 2 and above, whose ratio then comes out as zero). So an overflowing sinh or cosh is taken as the
+    infinity the C library's returns: The parts are then infinite, with the signs of their trigonometric factors,
+    and a part whose factor is zero is that zero, as in glibc."""
+    x = -z.imag
+    s, c = libm_sincos(z.real)
+    if abs(x) > accel._CM_LOG_LARGE_DOUBLE:
+        x_minus_one = x - math.copysign(1., x)
+        try:
+            sh = math.sinh(x_minus_one)
+        except OverflowError:
+            sh = math.copysign(math.inf, x_minus_one)
+        try:
+            ch = math.cosh(x_minus_one)
+        except OverflowError:
+            ch = math.inf
+        sre = c*sh*accel._M_E if (c != 0. or math.isfinite(sh)) else c*math.copysign(1., sh)
+        sim = s*ch*accel._M_E if (s != 0. or math.isfinite(ch)) else s
+    else:
+        sre = c*math.sinh(x)
+        sim = s*math.cosh(x)
+    return complex(sim, -sre)
 
 
 # Portable alias for the restrict qualifier (header lines 42-52): C++ spells it __restrict__; nothing in Python.
@@ -124,6 +202,19 @@ def fdiff2(a: int, b: int) -> int:
     return 0 if (a == b) else 1
 
 
+def fdiff_any(a: np.ndarray, b: np.ndarray) -> int:
+    """1 if any pair of entries of two arrays of one shape differs by fdiff's test, else 0: fdiff over the arrays in
+    one pass, for the setters' change scans (the same comparisons, entry by entry; a NaN counts as a difference, as
+    in fdiff).
+
+    Not a translation: the C scans entry by entry (cosmolike/generic_interface.cpp, the setters).
+    """
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    d = np.abs(a - b)
+    return int(not np.all((d < 1.0e-13 * np.abs(a + b)) | (d < 2.0e-38)))
+
+
 def fdiff(a: float, b: float) -> int:
     """0 if two doubles agree to a relative 1e-13 (or an absolute 2e-38), else 1.
 
@@ -153,6 +244,35 @@ def fdiff(a: float, b: float) -> int:
 # To find the bucket of a query value q in segment s:
 #     idx = start[s] + (int)((q - xmin[s]) * inv_dx[s]);
 # ---------------------------------------------------------------------------
+@accel.njit
+def _detect_uniform_segments_nb(x, n, rtol, max_seg, start, length, xmin, inv_dx):
+    """Numba kernel of detect_uniform_segments' walk, in its operations. Returns the number of segments, or -1 at
+    any of its error conditions (the caller then runs the plain loop, which reports it), the outputs then partly
+    written, as the plain loop leaves them before it stops."""
+    if n < 2:
+        return -1
+    nseg = 0
+    begin = 0
+    dx = x[1] - x[0]
+    if dx <= 0.0:
+        return -1
+    for i in range(1, n):
+        d = x[i+1] - x[i] if (i < n - 1) else dx
+        if d <= 0.0:
+            return -1
+        if (i == n - 1) or (math.fabs(d - dx) > rtol * math.fabs(dx)):
+            if nseg >= max_seg:
+                return -1
+            start[nseg] = begin
+            length[nseg] = n - begin if (i == n - 1) else i - begin + 1
+            xmin[nseg] = x[begin]
+            inv_dx[nseg] = 1.0 / dx
+            nseg += 1
+            begin = i
+            dx = d
+    return nseg
+
+
 def detect_uniform_segments(x: np.ndarray, n: int, rtol: float, max_seg: int, start: np.ndarray, len: np.ndarray,
                             xmin: np.ndarray, inv_dx: np.ndarray, name: str) -> int:
     """Split a strictly increasing grid into maximal runs of constant spacing (within rtol), for direct-index lookup.
@@ -164,6 +284,12 @@ def detect_uniform_segments(x: np.ndarray, n: int, rtol: float, max_seg: int, st
     messages. Returns the number of segments found (>= 1). Stops the program if x is not strictly increasing, or if
     the number of segments would exceed max_seg.
     """
+    if (accel.USE_NUMBA and isinstance(x, np.ndarray) and x.dtype == np.float64 and isinstance(start, np.ndarray)
+            and isinstance(len, np.ndarray) and isinstance(xmin, np.ndarray) and isinstance(inv_dx, np.ndarray)):
+        nseg = _detect_uniform_segments_nb(x, n, rtol, max_seg, start, len, xmin, inv_dx)  # the walk below
+        if nseg > 0:
+            return int(nseg)  # else an error condition: the plain loop below reports it
+
     # At least two points (C lines 55-58).
     if n < 2:
         log.log_fatal("%s: need at least two grid points, got n=%d", name, n)
@@ -1880,6 +2006,9 @@ def zero2d(a: np.ndarray, nx: int, ny: int) -> None:
 
     a: the array, written in place; nx, ny: its extents. Returns nothing.
     """
+    if accel.USE_NUMBA and isinstance(a, np.ndarray):  # the rows below in one assignment
+        a[:nx, :ny] = 0.0
+        return
     # Row by row (C lines 1692-1694).
     for i in range(nx):
         a[i][:ny] = 0.0  # memset(a[i], 0, ny * sizeof(double))
@@ -1892,6 +2021,9 @@ def zero3d(a: np.ndarray, nx: int, ny: int, nz: int) -> None:
 
     a: the array, written in place; nx, ny, nz: its extents. Returns nothing.
     """
+    if accel.USE_NUMBA and isinstance(a, np.ndarray):  # the rows below in one assignment
+        a[:nx, :ny, :nz] = 0.0
+        return
     # Row by row (C lines 1699-1703).
     for i in range(nx):
         for j in range(ny):
@@ -1905,6 +2037,9 @@ def zero4d(a: np.ndarray, nx: int, ny: int, nz: int, nw: int) -> None:
 
     a: the array, written in place; nx, ny, nz, nw: its extents. Returns nothing.
     """
+    if accel.USE_NUMBA and isinstance(a, np.ndarray):  # the rows below in one assignment
+        a[:nx, :ny, :nz, :nw] = 0.0
+        return
     # Row by row (C lines 1709-1715).
     for i in range(nx):
         for j in range(ny):

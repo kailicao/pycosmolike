@@ -354,6 +354,12 @@ def connected_matrix_cpp(probes: index_array_cov, pair_window: matrix_array_cov,
             raise SystemExit(1)
     # Finite values (C lines 325-333).
     for array in (pair_window, projected, measure):
+        if accel.USE_NUMBA:  # the same test by NumPy
+            if not np.all(np.isfinite(array)):
+                log.spdlog_critical("{}: connected projection inputs must be finite",
+                                    "connected_matrix_cpp")
+                raise SystemExit(1)
+            continue
         for index in range(array.size):
             if not math.isfinite(array.reshape(-1)[index]):
                 log.spdlog_critical("{}: connected projection inputs must be finite",

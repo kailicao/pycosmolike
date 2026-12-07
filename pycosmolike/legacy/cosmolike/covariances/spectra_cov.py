@@ -332,7 +332,8 @@ def linear_power_logk_rows_cov(a: float, nrow: int, ncol: int, log10k: np.ndarra
 
 @accel.njit
 def _linear_power_logk_rows_cov_nb(lnPL, nk, nz, j, dy, log10k, total_shift, log10k_min, inv_dx, coverH0, power):
-    """Numba kernel of linear_power_logk_rows_cov's z slice and row loops, in the plain loops' operations and order.
+    """Numba kernel of linear_power_logk_rows_cov's z slice and row loops, in the plain loops' operations, each
+    row in two passes (the interpolated ln P, then its exponential with the unit factor).
 
     Parameters: lnPL [nk+1][nz+1], cosmology.lnPL; nk, nz, its sizes; j, dy, the z bracket and weight; log10k
         [nrow][ncol]; total_shift; log10k_min, inv_dx, the table's log10 k axis; coverH0; power [nrow][ncol], written.
@@ -354,9 +355,10 @@ def _linear_power_logk_rows_cov_nb(lnPL, nk, nz, j, dy, log10k, total_shift, log
             if i > nk - 2:
                 i = nk - 2
             dx = (lg - slice[2*i]) / (slice[2*i+2] - slice[2*i])
-            out_lnP = ((1.0-dx) * slice[2*i+1]
-                       + dx * slice[2*i+3])
-            power[row, m] = (math.exp(out_lnP)
+            power[row, m] = ((1.0-dx) * slice[2*i+1]
+                             + dx * slice[2*i+3])
+        for m in range(ncol):  # a second pass over the row (faster than one loop): ln P to P, in place
+            power[row, m] = (math.exp(power[row, m])
                              / (coverH0
                                 * coverH0
                                 * coverH0))
@@ -367,9 +369,9 @@ def _tree_averages_logk_cov_nb(lnPL, nk, nz, j, dy, log10s, total_shift, log10k_
                                pk1, corner, weight, pair_block, nchunk, average):
     """Parallel Numba kernel of tree_averages_logk_cov's loop over blocks of pair_block pairs: each block's power
     rows (_linear_power_logk_rows_cov_nb) into its thread's buffer, then its averages (perturbation_cov's
-    _tree_averages_cov_nb), the blocks split into nchunk contiguous chunks spread over the threads (accel.threads),
-    each with one buffer. Each pair's values depend only on its own row, so they are the serial loop's on any number
-    of threads.
+    _tree_averages_cov_nb, which takes the pairs four at a time), the blocks split into nchunk contiguous chunks
+    spread over the threads (accel.threads), each with one buffer. Each pair's values depend only on its own row, so
+    they are the serial loop's on any number of threads.
 
     Parameters: lnPL, nk, nz, j, dy, total_shift, log10k_min, inv_dx, coverH0: as _linear_power_logk_rows_cov_nb's;
         log10s [npair][nangle]; k0, k1, pk0, pk1 [npair], corner, weight [nangle]: as _tree_averages_cov_nb's;
@@ -926,6 +928,24 @@ def fill_radial_cov(radial: radial_cov, amin: float, nwindow: int, include_ia: i
     # a positive distance interval.
     # (C lines 762-773)
     # OpenMP: parallel for over node, schedule(static) (C line 774)
+    if accel.USE_NUMBA and not include_ia:  # the Numba kernel of the loop below (accel.py), through the twins
+        lens_args = redshift_spline.nz_lens_photoz_args()
+        source_args = redshift_spline.nz_source_photoz_args()
+        bias_args = bias.bias_args()
+        scale = np.asarray(radial.geometry[0][:radial.nnode])
+        curvature = structs.cosmology.Omega_m+structs.cosmology.Omega_v-1.
+        if (lens_args is not None and source_args is not None and bias_args is not None
+                and -1e-6 <= curvature <= 1e-6 and bool(np.all((scale > 0) & (scale < 1)))):
+            bad = _fill_radial_cov_nb(radial.nnode, radial.nlens, amin, inv_da, 1.5*structs.cosmology.Omega_m,
+                                      cosmo3D.chi_args(), lens_args, source_args, bias_args,
+                                      np.asarray(efficiency), radial.geometry, radial.window)
+            if bad >= 0:
+                log.log_fatal("radial_inputs_cov: nonpositive distance or measure at "
+                              "a=%g; check the distance table and panel endpoints", radial.geometry[0][bad])
+                raise SystemExit(1)
+            efficiency = None
+            return
+
     for node in range(radial.nnode):
         # (C lines 776-779)
         a = radial.geometry[0][node]
@@ -1459,100 +1479,118 @@ def limber_spectra_cov(radial: radial_cov, nell: int, ell: np.ndarray, linear: i
     # next loop reuses its results across every catalog pairing.
     # (C lines 1272-1281)
     # OpenMP: parallel for over node, schedule(static) (C line 1282)
+    power_args = None
     if accel.USE_NUMBA:  # ell+0.5 once, by NumPy's elementwise sums (the plain loop's values)
         ell_half = np.asarray(ell[:nell], dtype=np.float64)+0.5
-    for node in range(nnode):
-        # (C lines 1284-1285)
-        a = radial.geometry[0][node]
-        fk = radial.geometry[2][node]
-
-        # This node's rows of the two power roles. restrict promises that they
-        # do not overlap, so a store to one never forces a reload of the other.
-        # (C lines 1287-1290)
-        k = power[0][node]
-        pk = power[1][node]
-
-        # Limber wavenumbers k = (ell+1/2)/f_K of every multipole at this
-        # node, in (c/H0)^-1. All share one redshift bracket in the power
-        # reader.
-        # (C lines 1292-1297)
-        if accel.USE_NUMBA:  # the same values by NumPy's elementwise arithmetic
-            k[:nell] = ell_half/fk
-        else:
-            for index in range(nell):
-                k[index] = (ell[index]+0.5)/fk
-
-        # (C lines 1299-1313)
+        if not include_rsd:
+            power_args = cosmo3D.p_at_a_args(bool(linear) or cosmo3D.pdelta_dispatch() == 3)
+    if power_args is not None:
+        # The Numba kernel of the node loop below (accel.py): the power and the radial measure of every node. For
+        # linear == 2 the read is at a = 1, times the node's growth squared, formed here as the loop forms it.
+        growth = np.ones(nnode)
         if linear == 2:
-            # Subtract precisely the separable field used by FFTLog: its
-            # anchor spectrum at a=1 times the same supplied growth squared,
-            # with growfac normalized to D(1)=1. Using p_lin(k,a) instead would
-            # leave a scale-dependent residual.
-            cosmo3D.p_lin_at_a(1.0, k, nell, pk)
-            growth = cosmo3D.growfac(a)
+            for node in range(nnode):
+                growth[node] = cosmo3D.growfac(radial.geometry[0][node])
+        _limber_spectra_cov_power_nb(nell, ell_half, radial.geometry, linear == 2, growth, power_args,
+                                     accel.threads(), power)
+    else:
+        for node in range(nnode):
+            # (C lines 1284-1285)
+            a = radial.geometry[0][node]
+            fk = radial.geometry[2][node]
+
+            # This node's rows of the two power roles. restrict promises that they
+            # do not overlap, so a store to one never forces a reload of the other.
+            # (C lines 1287-1290)
+            k = power[0][node]
+            pk = power[1][node]
+
+            # Limber wavenumbers k = (ell+1/2)/f_K of every multipole at this
+            # node, in (c/H0)^-1. All share one redshift bracket in the power
+            # reader.
+            # (C lines 1292-1297)
+            if accel.USE_NUMBA:  # the same values by NumPy's elementwise arithmetic
+                k[:nell] = ell_half/fk
+            else:
+                for index in range(nell):
+                    k[index] = (ell[index]+0.5)/fk
+
+            # (C lines 1299-1313)
+            if linear == 2:
+                # Subtract precisely the separable field used by FFTLog: its
+                # anchor spectrum at a=1 times the same supplied growth squared,
+                # with growfac normalized to D(1)=1. Using p_lin(k,a) instead would
+                # leave a scale-dependent residual.
+                cosmo3D.p_lin_at_a(1.0, k, nell, pk)
+                growth = cosmo3D.growfac(a)
+                for index in range(nell):
+                    pk[index] *= growth*growth
+            elif linear:
+                cosmo3D.p_lin_at_a(a, k, nell, pk)
+            else:
+                cosmo3D.Pdelta_at_a(a, k, nell, pk)
+
+            if accel.USE_NUMBA and not include_rsd:
+                # The radial measure of the loop below by NumPy's elementwise arithmetic (the plain loop's values); the
+                # windows, which do not depend on the power, are filled for all nodes after this loop.
+                k[:nell] = radial.geometry[3][node]*pk[:nell]/(fk*fk)
+                continue
+
+            # For each ell at this distance, combine its angular factors (see the
+            # header) with the base windows and optional RSD. Retain dchi*P/f_K^2
+            # once per ell, instead of recomputing it for every pair of catalogs.
+            # (C lines 1315-1318)
             for index in range(nell):
-                pk[index] *= growth*growth
-        elif linear:
-            cosmo3D.p_lin_at_a(a, k, nell, pk)
-        else:
-            cosmo3D.Pdelta_at_a(a, k, nell, pk)
+                # l is the multipole and ell_shift = l+1/2. The angular factors are
+                # magnification = l(l+1)/(l+1/2)^2 and
+                # shear = sqrt((l-1) l (l+1) (l+2))/(l+1/2)^2; l >= 1 keeps the
+                # square root real.
+                # (C lines 1319-1327)
+                l = ell[index]
+                ell_shift = l+0.5
+                magnification = l*(l+1.0)/(ell_shift*ell_shift)
+                shear = (math.sqrt((l-1.0)*l*(l+1.0)*(l+2.0))
+                         / (ell_shift*ell_shift))
 
-        if accel.USE_NUMBA and not include_rsd:  # the Numba kernel of the loop below (accel.py)
-            _limber_spectra_cov_window_nb(ell, node, radial.geometry[3][node], fk, np.asarray(radial.window),
-                                          radial.nlens, pk, k, window)
-            continue
+                # The k row has served the power read. Reuse it for the common
+                # positive integration factor dchi*P/f_K^2 at each multipole.
+                # (C lines 1329-1331)
+                k[index] = radial.geometry[3][node]*pk[index]/(fk*fk)
 
-        # For each ell at this distance, combine its angular factors (see the
-        # header) with the base windows and optional RSD. Retain dchi*P/f_K^2
-        # once per ell, instead of recomputing it for every pair of catalogs.
-        # (C lines 1315-1318)
-        for index in range(nell):
-            # l is the multipole and ell_shift = l+1/2. The angular factors are
-            # magnification = l(l+1)/(l+1/2)^2 and
-            # shear = sqrt((l-1) l (l+1) (l+2))/(l+1/2)^2; l >= 1 keeps the
-            # square root real.
-            # (C lines 1319-1327)
-            l = ell[index]
-            ell_shift = l+0.5
-            magnification = l*(l+1.0)/(ell_shift*ell_shift)
-            shear = (math.sqrt((l-1.0)*l*(l+1.0)*(l+2.0))
-                     / (ell_shift*ell_shift))
+                # The Limber form of the RSD window (W_RSD, radial_weights.c)
+                # combines the lens density at chi and at a second shell
+                # chi*(ell+3/2)/(ell+1/2). If that shell is beyond the supplied
+                # distance table, stop rather than silently discarding its
+                # contribution or extrapolating a_chi.
+                # (C lines 1333-1348)
+                a_shift = a
+                if include_rsd:
+                    chi_shift = (radial.geometry[1][node]
+                                 * (ell_shift+1.0)/ell_shift)
+                    if chi_shift > chi_max:
+                        log.log_fatal("limber_spectra_cov: RSD distance %g exceeds %g; "
+                                      "extend the distance table", chi_shift, chi_max)
+                        raise SystemExit(1)
+                    a_shift = cosmo3D.a_chi(chi_shift)
 
-            # The k row has served the power read. Reuse it for the common
-            # positive integration factor dchi*P/f_K^2 at each multipole.
-            # (C lines 1329-1331)
-            k[index] = radial.geometry[3][node]*pk[index]/(fk*fk)
+                # Combine contributions to one observed field before pairing fields.
+                # This retains density-magnification and lensing-IA cross terms.
+                # (C lines 1350-1365)
+                for field in range(nfield):
+                    if field < radial.nlens:
+                        value = (radial.window[0][field][node]
+                                 + magnification*radial.window[1][field][node])
+                        if include_rsd:
+                            value += radial_weights.W_RSD(ell_shift, a, a_shift, field)
+                        window[index][field][node] = value
+                    else:
+                        window[index][field][node] = (shear
+                                                      * (radial.window[1][field][node]
+                                                         + radial.window[2][field][node]))
 
-            # The Limber form of the RSD window (W_RSD, radial_weights.c)
-            # combines the lens density at chi and at a second shell
-            # chi*(ell+3/2)/(ell+1/2). If that shell is beyond the supplied
-            # distance table, stop rather than silently discarding its
-            # contribution or extrapolating a_chi.
-            # (C lines 1333-1348)
-            a_shift = a
-            if include_rsd:
-                chi_shift = (radial.geometry[1][node]
-                             * (ell_shift+1.0)/ell_shift)
-                if chi_shift > chi_max:
-                    log.log_fatal("limber_spectra_cov: RSD distance %g exceeds %g; "
-                                  "extend the distance table", chi_shift, chi_max)
-                    raise SystemExit(1)
-                a_shift = cosmo3D.a_chi(chi_shift)
-
-            # Combine contributions to one observed field before pairing fields.
-            # This retains density-magnification and lensing-IA cross terms.
-            # (C lines 1350-1365)
-            for field in range(nfield):
-                if field < radial.nlens:
-                    value = (radial.window[0][field][node]
-                             + magnification*radial.window[1][field][node])
-                    if include_rsd:
-                        value += radial_weights.W_RSD(ell_shift, a, a_shift, field)
-                    window[index][field][node] = value
-                else:
-                    window[index][field][node] = (shear
-                                                  * (radial.window[1][field][node]
-                                                     + radial.window[2][field][node]))
+    if accel.USE_NUMBA and not include_rsd:  # the Numba kernel of the window loop above, for all nodes (accel.py)
+        _limber_spectra_cov_windows_nb(np.asarray(ell[:nell], dtype=np.float64), np.asarray(radial.window),
+                                       radial.nlens, accel.threads(), window)
 
     # --- 3. INTEGRATE EACH FIELD PAIR ON THE SAME RADIAL RULE ---
 
@@ -1573,6 +1611,9 @@ def limber_spectra_cov(radial: radial_cov, nell: int, ell: np.ndarray, linear: i
         out = np.empty((npair, nell))
         _limber_spectra_cov_sum_nb(window, power[0], pairs, accel.threads(), out)
         for pair in range(npair):
+            if isinstance(spectra[pair], np.ndarray):  # the same copy by NumPy
+                spectra[pair][:nell] = out[pair]
+                continue
             for index in range(nell):
                 spectra[pair][index] = out[pair, index]
     else:
@@ -1680,9 +1721,10 @@ def _limber_spectra_cov_sum_nb(window, measure, pairs, nchunk, out):
     fma(window[index][A_p][node]*window[index][B_p][node], measure[node][index], total), the arithmetic of one lane
     of the C's two-lane SIMD loop (each pair's own total; one product, then one fused multiply-add per node).
 
-    At each multipole the npair sums advance together, one node at a time (each still its own chain, in node
-    order), so that the independent chains overlap in the processor's pipelines; the multipoles are split into
-    nchunk contiguous chunks spread over the threads (accel.prange), each chunk with its own array of totals.
+    At each multipole four pairs' sums advance together along the nodes (each still its own chain, in node order,
+    its total in a local variable), so that the independent chains overlap in the processor's pipelines; the
+    multipoles are split into nchunk contiguous chunks spread over the threads (accel.prange), each chunk with its
+    own row for the measure of one multipole.
 
     Parameters: window [nell][nfield][nnode]; measure [nnode][nell] (dchi P/f_K^2); pairs [2][npair] (int);
         nchunk; out [npair][nell], written.
@@ -1692,48 +1734,148 @@ def _limber_spectra_cov_sum_nb(window, measure, pairs, nchunk, out):
     nnode = window.shape[2]
     npair = pairs.shape[1]
     for chunk in accel.prange(nchunk):
-        total = np.empty(npair)
+        weights = np.empty(nnode)
         for index in range(chunk*nell//nchunk, (chunk+1)*nell//nchunk):
-            for pair in range(npair):
-                total[pair] = 0.0
             for node in range(nnode):
-                weight = measure[node, index]
-                for pair in range(npair):
-                    total[pair] = accel.fma(window[index, pairs[0, pair], node]*window[index, pairs[1, pair], node],
-                                            weight, total[pair])
-            for pair in range(npair):
-                out[pair, index] = total[pair]
+                weights[node] = measure[node, index]
+            rows = window[index]
+            pair = 0
+            while pair+4 <= npair:
+                left0 = rows[pairs[0, pair]]
+                right0 = rows[pairs[1, pair]]
+                left1 = rows[pairs[0, pair+1]]
+                right1 = rows[pairs[1, pair+1]]
+                left2 = rows[pairs[0, pair+2]]
+                right2 = rows[pairs[1, pair+2]]
+                left3 = rows[pairs[0, pair+3]]
+                right3 = rows[pairs[1, pair+3]]
+                total0 = 0.0
+                total1 = 0.0
+                total2 = 0.0
+                total3 = 0.0
+                for node in range(nnode):
+                    weight = weights[node]
+                    total0 = accel.fma(left0[node]*right0[node], weight, total0)
+                    total1 = accel.fma(left1[node]*right1[node], weight, total1)
+                    total2 = accel.fma(left2[node]*right2[node], weight, total2)
+                    total3 = accel.fma(left3[node]*right3[node], weight, total3)
+                out[pair, index] = total0
+                out[pair+1, index] = total1
+                out[pair+2, index] = total2
+                out[pair+3, index] = total3
+                pair += 4
+            while pair < npair:  # the last one to three pairs, one chain at a time
+                left0 = rows[pairs[0, pair]]
+                right0 = rows[pairs[1, pair]]
+                total0 = 0.0
+                for node in range(nnode):
+                    total0 = accel.fma(left0[node]*right0[node], weights[node], total0)
+                out[pair, index] = total0
+                pair += 1
 
 
-@accel.njit
-def _limber_spectra_cov_window_nb(ell, node, measure_weight, fk, base, nlens, pk, k, window):
-    """Numba kernel of limber_spectra_cov's per-node window loop without RSD: for each ell, the radial measure
-    k[index] = measure_weight*pk[index]/(fk*fk) (dchi P/f_K^2, written over the wavenumbers) and each field's window
-    at this node, density plus magnification for lens fields, the spin factor times (lensing + NLA) for source
-    fields, in the plain loop's operations and order.
+@accel.njit_parallel
+def _limber_spectra_cov_power_nb(nell, ell_half, geometry, anchored, growth, power_args, nchunk, power):
+    """Parallel Numba kernel of limber_spectra_cov's loop over the distance nodes without RSD, the power half: at
+    each node the Limber wavenumbers k = (ell+1/2)/f_K, the power there (p_lin_at_a or p_nonlin_at_a through
+    their twins, the z cell once per node), and the radial measure dchi P/f_K^2, in the plain loop's operations;
+    the nodes are split into nchunk contiguous chunks spread over the threads (accel.prange), each node writing
+    only its own rows.
 
-    Parameters: ell [nell]; node; measure_weight, geometry[3][node]; fk, f_K at the node; base [3][nfield][nnode],
-        the snapshot's windows; nlens; pk [nell], the power at the node; k [nell], overwritten with the measure;
-        window [nell][nfield][nnode], written at this node.
+    Parameters: nell; ell_half [nell], ell+1/2; geometry [4][nnode] (a, chi, f_K, dchi); anchored: true for
+        linear == 2, the read at a = 1 times growth[node]^2; growth [nnode], D(a) (read only if anchored);
+        power_args, the tuple of cosmo3D.p_at_a_args; nchunk; power [2][nnode][nell], written: [0] the measure,
+        [1] the power.
+    Returns: nothing.
+    """
+    nnode = geometry.shape[1]
+    for chunk in accel.prange(nchunk):
+        for node in range(chunk*nnode//nchunk, (chunk+1)*nnode//nchunk):
+            a = geometry[0, node]
+            fk = geometry[2, node]
+            cell, dy = cosmo3D._p_zcell_nb(1.0 if anchored else a, power_args)
+            for index in range(nell):
+                pk = cosmo3D._p_read_nb(ell_half[index]/fk, cell, dy, power_args)
+                if anchored:
+                    pk *= growth[node]*growth[node]
+                power[1, node, index] = pk
+                power[0, node, index] = geometry[3, node]*pk/(fk*fk)
+
+
+@accel.njit_parallel
+def _limber_spectra_cov_windows_nb(ell, base, nlens, nchunk, window):
+    """Numba kernel of limber_spectra_cov's window loop without RSD, for all nodes: each field's complete window at
+    each multipole, density plus magnification for lens fields, the spin factor times (lensing + NLA) for source
+    fields, each value by the plain loop's operations, filled in the array's order (multipole, field, node).
+
+    Parameters: ell [nell]; base [3][nfield][nnode], the snapshot's windows; nlens; nchunk, the contiguous chunks
+        of multipoles spread over the threads (accel.prange); window [nell][nfield][nnode], written.
     Returns: nothing.
     """
     nell = ell.shape[0]
     nfield = base.shape[1]
-    for index in range(nell):
-        l = ell[index]
-        ell_shift = l+0.5
-        magnification = l*(l+1.0)/(ell_shift*ell_shift)
-        shear = (math.sqrt((l-1.0)*l*(l+1.0)*(l+2.0))
-                 / (ell_shift*ell_shift))
-        k[index] = measure_weight*pk[index]/(fk*fk)
+    nnode = window.shape[2]
+    for chunk in accel.prange(nchunk):
+        for index in range(chunk*nell//nchunk, (chunk+1)*nell//nchunk):
+            l = ell[index]
+            ell_shift = l+0.5
+            magnification = l*(l+1.0)/(ell_shift*ell_shift)
+            shear = (math.sqrt((l-1.0)*l*(l+1.0)*(l+2.0))
+                     / (ell_shift*ell_shift))
+            for field in range(nfield):
+                if field < nlens:
+                    for node in range(nnode):
+                        window[index, field, node] = (base[0, field, node]
+                                                      + magnification*base[1, field, node])
+                else:
+                    for node in range(nnode):
+                        window[index, field, node] = (shear
+                                                      * (base[1, field, node]
+                                                         + base[2, field, node]))
+
+
+@accel.njit
+def _fill_radial_cov_nb(nnode, nlens, amin, inv_da, lensing_front, chi_args, lens_args, source_args, bias_args,
+                        efficiency, geometry, window):
+    """Numba kernel of fill_radial_cov's loop over the samples, for a flat cosmology (f_K = chi) and without the
+    NLA window: each sample's distances, measure, and base windows, with chi_all, nz_lens_photoz, nz_source_photoz,
+    gb1, and gbmag through their twins, in the plain loop's operations and order.
+
+    Parameters: nnode, nlens, amin: as there; inv_da, (nwindow-1)/(1-amin); lensing_front, 1.5 Omega_m; chi_args,
+        lens_args, source_args, bias_args: the twins' arguments; efficiency [nfield][nwindow]; geometry [4][nnode],
+        rows 1 and 2 written, row 3 multiplied by dchi/da; window [3][nfield][nnode], rows 0 and 1 written.
+    Returns: -1, or the first sample with a nonpositive distance or measure (the samples before it are filled).
+    """
+    nfield = window.shape[1]
+    for node in range(nnode):
+        a = geometry[0, node]
+        z = 1.0/a-1.0
+        chi, dchida = cosmo3D._chi_all_nb(a, chi_args)
+        fk = chi
+        if (not (fk > 0.0)
+                or not (dchida > 0.0)):
+            return node
+        hubble = 1.0/((a*a)*dchida)
+        geometry[1, node] = chi
+        geometry[2, node] = fk
+        geometry[3, node] *= dchida
+        position = (a-amin)*inv_da
+        left = int(position)
+        fraction = position-left
+        prefactor = lensing_front*fk/a
         for field in range(nfield):
+            g = ((1.0-fraction)*efficiency[field, left]
+                 + fraction*efficiency[field, left+1])
             if field < nlens:
-                window[index, field, node] = (base[0, field, node]
-                                              + magnification*base[1, field, node])
+                window[0, field, node] = (bias._gb1_nb(z, field, bias_args)
+                                          * (redshift_spline._nz_lens_photoz_nb(1./a-1, field, lens_args)*hubble))
+                window[1, field, node] = (bias._gbmag_nb(z, field, bias_args)
+                                          * prefactor*g)
             else:
-                window[index, field, node] = (shear
-                                              * (base[1, field, node]
-                                                 + base[2, field, node]))
+                source = field-nlens
+                window[0, field, node] = redshift_spline._nz_source_photoz_nb(1.0/a-1.0, source, source_args)*hubble
+                window[1, field, node] = prefactor*g
+    return -1
 
 
 @accel.njit

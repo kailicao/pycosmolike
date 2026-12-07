@@ -1,0 +1,272 @@
+"""The likelihood: the data, the row mask, the inverse covariance, and chi^2.
+
+Classes
+-------
+Likelihood : The measured data vector with its mask and covariance, and the chi^2 of a theory vector.
+
+Notes
+-----
+`Likelihood(data, covariance, layout, mask)` takes its inputs as arrays, as the design page draws it, so that a
+covariance computed from a model (`Covariance`, open question 10 of the design page) can be passed in;
+`Likelihood.from_config(cfg, layout)` reads the three files of today's datasets (data, covariance, mask). The
+inverse is that of the masked correlation matrix, rescaled, as cosmolike/generic_interface.cpp does, with its
+checks; on the NPY path (`pycosmolike/npyio.py`, its mode read when the likelihood is made) an inverse computed and
+checked by an earlier setup on the same masked covariance and linear algebra is loaded instead.
+
+"""
+
+import numpy as np
+
+from pycosmolike import kernels
+from pycosmolike.config import Config
+from pycosmolike.layout import Layout
+
+
+class Likelihood:
+    """The data, the mask, and the inverse covariance of a run, and the chi^2 of a theory vector.
+
+    Parameters
+    ----------
+    data : np.array, shape: `(ndata,)`, dtype: ``float``
+        The measured vector in the layout's order.
+    covariance : np.array, shape: `(ndata, ndata)`, dtype: ``float``, or Covariance
+        The covariance in the layout's order, or a computed `Covariance` (its `total()`).
+    layout : Layout
+    mask : np.array, shape: `(ndata,)`, dtype: ``int``, optional
+        1 for a row kept, 0 for a masked one; every row of the probes run by default.
+
+    Attributes
+    ----------
+    cfg : Config or None
+        The configuration the files came from (`from_config`).
+    layout : Layout
+    mask : np.array, shape: `(ndata,)`, dtype: ``int32``
+        1 for a row kept, 0 for a masked one (the mask file's column 1, and 0 in the blocks of probes not run).
+    index_sqzd : np.array, shape: `(ndata,)`, dtype: ``int32``
+        The row of each kept entry in the squeezed vectors, -1 for a masked one.
+    data : np.array, shape: `(ndata,)`, dtype: ``float``
+        The measured vector, 0 at the masked rows.
+    data_sqzd : np.array, shape: `(ndata_sqzd,)`, dtype: ``float``
+    cov : np.array, shape: `(ndata, ndata)`, dtype: ``float``
+        The covariance, its off-diagonal entries of masked rows 0.
+    inv_cov : np.array, shape: `(ndata, ndata)`, dtype: ``float``
+        Its inverse, the masked rows and columns 0.
+    cov_sqzd, inv_cov_sqzd : np.array, shape: `(ndata_sqzd, ndata_sqzd)`, dtype: ``float``
+
+    Class Methods
+    -------------
+    from_config : The likelihood of today's files (the `likelihood` section's data, covariance, and mask).
+
+    Methods
+    -------
+    chi2 : (t - d)^T C^-1 (t - d) over the kept rows.
+    apply : Write the likelihood into the legacy `IP` singleton and `like.Ndata`.
+
+    """
+
+    MASK_GUARD = 1e-13  # Added to the mask file's values before truncating them to integers.
+    RESIDUAL_TOL = 1.0e-8  # The inverse is accepted if max |R R^-1 - I| is below this.
+    COV_COLUMNS = {3: (2,), 4: (2, 3), 10: (8, 9)}  # The covariance file's layouts: the columns summed.
+    SET_INV_COV_VERSION = 1  # The version of the kept inverses' keys (generic_interface._SET_INV_COV_VERSION).
+
+    def __init__(self, data: np.array, covariance: "np.array | object", layout: Layout, mask: np.array = None) -> None:
+        self.cfg = None
+        self.files = ("", "", "")  # (mask, data, covariance) file names, for `apply`.
+        self.layout = layout
+        self.ndata = layout.ndata
+        if not self.ndata > 0:
+            raise ValueError("likelihood: the layout's vector is empty")
+        self._set_mask(np.ones(self.ndata, dtype=np.int32) if mask is None else mask, "mask")
+        data = np.asarray(data, dtype=float)
+        if data.shape != (self.ndata,):
+            raise ValueError(f"likelihood: data of shape {data.shape} for {self.ndata} entries")
+        self.data = data*self.mask  # The masked rows 0.
+        self.data_sqzd = self.data[self.mask > 0]
+        if hasattr(covariance, "total"):  # A computed Covariance.
+            covariance = covariance.total()
+        cov = np.array(covariance, dtype=float)  # A copy: the caller's array is not changed.
+        if cov.shape != (self.ndata, self.ndata):
+            raise ValueError(f"likelihood: covariance of shape {cov.shape} for {self.ndata} entries")
+        keep = np.outer(self.mask, self.mask).astype(float)  # The masked rows' off-diagonal entries 0.
+        np.fill_diagonal(keep, 1.0)
+        cov *= keep
+        self._invert(cov)
+
+    @classmethod
+    def from_config(cls, cfg: Config, layout: Layout) -> "Likelihood":
+        """The likelihood of today's files: the `likelihood` section's data vector, covariance, and mask.
+
+        Parameters
+        ----------
+        cfg : Config
+        layout : Layout
+
+        Returns
+        -------
+        Likelihood
+
+        Replaces: cosmolike/generic_interface.hpp#cosmolike_interface::init_data_Mx2pt_N (3x2pt): `IP::set_mask`,
+        `IP::set_data`, and the reading of `IP::set_inv_cov`.
+        """
+        from pycosmolike.legacy import accel
+        from pycosmolike.legacy.cosmolike import generic_interface as gi
+        lk, n = cfg.likelihood, layout.ndata
+        if not n > 0:
+            raise ValueError("likelihood: the layout's vector is empty")
+        table = gi.read_table(lk.mask_file)
+        if int(table.shape[0]) != n:
+            raise ValueError(f"likelihood.mask_file: {table.shape[0]} rows for {n} entries")
+        mask = (table[:, 1] + cls.MASK_GUARD).astype(np.int32)  # Truncated toward zero, as the C's int().
+        if np.any((mask != 0) & (mask != 1)):
+            raise ValueError(f"likelihood.mask_file: {lk.mask_file}: entries other than 0 and 1")
+        table = gi.read_table(lk.data_file)
+        if int(table.shape[0]) != n:
+            raise ValueError(f"likelihood.data_file: {table.shape[0]} rows for {n} entries")
+        data = table[:, 1]  # Read by position (column 1).
+        table = gi.read_table(lk.cov_file)
+        ncols = int(table.shape[1])
+        if ncols not in cls.COV_COLUMNS:
+            raise ValueError(f"likelihood.cov_file: {lk.cov_file}: {ncols} columns (expected 3, 4, or 10)")
+        kept = cls._probe_mask(mask, layout)
+        cov = np.zeros((n, n))
+        if not (accel.USE_NUMBA and kernels.linalg._set_inv_cov_fill_nb(table, ncols, kept, n, cov)):
+            cls._fill_cov(table, ncols, kept, cov)
+        like = cls(data, cov, layout, mask)
+        like.cfg = cfg
+        like.files = (lk.mask_file, lk.data_file, lk.cov_file)
+        return like
+
+    @staticmethod
+    def _probe_mask(mask: np.array, layout: Layout) -> np.array:
+        """The mask with the blocks of the probes not run set to 0 (a copy)."""
+        mask = np.array(mask, dtype=np.int32)
+        for name, start, size in zip(("ss", "gs", "gg"), layout.starts, layout.sizes):
+            if not layout.flags[name]:
+                mask[start:start + size] = 0
+        return mask
+
+    def _set_mask(self, mask: np.array, name: str) -> None:
+        """Replaces: cosmolike/generic_interface.hpp#cosmolike_interface::IP::set_mask (3x2pt; the mask given)."""
+        mask = np.asarray(mask)
+        if mask.shape != (self.ndata,):
+            raise ValueError(f"likelihood: {name} of shape {mask.shape} for {self.ndata} entries")
+        if np.any((mask != 0) & (mask != 1)):
+            raise ValueError(f"likelihood: {name} has entries other than 0 and 1")
+        mask = self._probe_mask(mask, self.layout)
+        self.ndata_sqzd = int(np.sum(mask))
+        if not self.ndata_sqzd > 0:
+            raise ValueError(f"likelihood: the {name} leaves no data points")
+        self.mask = mask
+        self.index_sqzd = np.where(mask > 0, np.cumsum(mask) - 1, -1).astype(np.int32)
+
+    def _invert(self, cov: np.array) -> None:
+        """Check and invert the masked covariance (through its correlation matrix).
+
+        Replaces: cosmolike/generic_interface.cpp#cosmolike_interface::IP::set_inv_cov (without the CMB band
+        powers' Hartlap factor, outside this version's layouts).
+        """
+        from pycosmolike import npyio
+        from pycosmolike.legacy import accel
+        from pycosmolike.legacy.cosmolike import generic_interface as gi
+        n = self.ndata
+        self.cov = cov
+
+        # The inverse of the correlation matrix R = C/(sigma_i sigma_j), with BLAS and OpenMP on one thread.
+        gi.set_blas_single_threaded()
+        with gi.ScopedSerialAlgebra():
+            diag = np.diag(cov)
+            if np.any(~(diag > 0.0)):
+                i = int(np.flatnonzero(~(diag > 0.0))[0])
+                raise ValueError(f"likelihood: non-positive variance {diag[i]} at entry {i}")
+            copy = cached = None
+            if npyio.mode == "npy":
+                copy = npyio.inverse_path("set_inv_cov", self.SET_INV_COV_VERSION, cov)
+                cached = npyio.load_inverse(copy, cov.shape, "set_inv_cov")
+            if cached is not None:
+                inv = cached
+            else:
+                sigma = np.sqrt(np.diag(cov))
+                sigma_pair = np.outer(sigma, sigma)
+                corr = cov/sigma_pair
+                eigvals = np.linalg.eigvalsh(corr)
+                if np.any(~(eigvals > 0.0)):
+                    raise ValueError("likelihood: the masked correlation matrix is not positive definite "
+                                     f"(smallest eigenvalue {eigvals.min()})")
+                ident = np.eye(n, n)
+                inv_corr = np.linalg.solve(corr, ident)
+                residual = np.abs(corr @ inv_corr - ident).max()
+                if not residual < self.RESIDUAL_TOL:
+                    raise ValueError(f"likelihood: the inverse is wrong (max |R R^-1 - I| = {residual})")
+                inv = inv_corr/sigma_pair
+                if copy is not None:
+                    npyio.save_inverse(copy, inv, "set_inv_cov")
+
+        # The mask applied again to the inverse, and the squeezed copies.
+        m = self.ndata_sqzd
+        self.cov_sqzd, self.inv_cov_sqzd = np.empty((m, m)), np.empty((m, m))
+        if accel.USE_NUMBA:
+            kernels.linalg._set_inv_cov_masks_nb(n, self.mask, self.index_sqzd, cov, inv, self.cov_sqzd,
+                                                 self.inv_cov_sqzd)
+        else:
+            for i in range(n):
+                inv[i, i] *= self.mask[i]*self.mask[i]
+                for j in range(i):
+                    inv[i, j] *= self.mask[i]*self.mask[j]
+                    inv[j, i] = inv[i, j]
+            kept = np.flatnonzero(self.mask > 0)
+            self.cov_sqzd[:, :] = cov[np.ix_(kept, kept)]
+            self.inv_cov_sqzd[:, :] = inv[np.ix_(kept, kept)]
+        self.inv_cov = inv
+
+    @classmethod
+    def _fill_cov(cls, table: np.array, ncols: int, mask: np.array, cov: np.array) -> None:
+        """The covariance from the file's rows, in their order: entry (j, k), masked off the diagonal, mirrored (the
+        plain loop of `_set_inv_cov_fill_nb`)."""
+        cols = cls.COV_COLUMNS[ncols]
+        for row in table:
+            j, k = int(row[0]), int(row[1])
+            cov[j, k] = row[cols[0]] if len(cols) == 1 else row[cols[0]] + row[cols[1]]
+            if j != k:
+                cov[j, k] *= mask[j]
+                cov[j, k] *= mask[k]
+                cov[k, j] = cov[j, k]
+
+    def chi2(self, theory: np.array) -> float:
+        """chi^2 = (t - d)^T C^-1 (t - d) over the kept rows.
+
+        Parameters
+        ----------
+        theory : np.array, shape: `(ndata,)`, dtype: ``float``
+            The theory vector in the layout's order (its masked rows are not read).
+
+        Returns
+        -------
+        float
+
+        Replaces: cosmolike/generic_interface.cpp#cosmolike_interface::IP::get_chi2.
+        """
+        if theory.size != self.ndata:
+            raise ValueError(f"Likelihood.chi2: a vector of {theory.size} entries for {self.ndata}")
+        delta = theory[self.mask > 0] - self.data_sqzd
+        chi2 = np.dot(delta, self.inv_cov_sqzd @ delta)
+        if chi2 < 0.0:
+            raise ValueError(f"Likelihood.chi2: chi2 = {chi2} (the inverse covariance is not positive definite)")
+        return chi2
+
+    def apply(self) -> None:
+        """Write the likelihood into `like.Ndata` and the legacy `IP` singleton, for the legacy code that reads them
+        (the bindings, the baryonic principal components).
+
+        Replaces: cosmolike/generic_interface.hpp#cosmolike_interface::init_data_Mx2pt_N (3x2pt).
+        """
+        from pycosmolike.legacy.cosmolike import generic_interface as gi
+        from pycosmolike.legacy.cosmolike import structs
+        structs.like.Ndata = self.ndata
+        ip = gi.IP.get_instance()
+        ip.ndata_, ip.ndata_sqzd_ = self.ndata, self.ndata_sqzd
+        ip.mask_filename_, ip.data_filename_, ip.cov_filename_ = self.files
+        ip.mask_, ip.index_sqzd_ = self.mask, self.index_sqzd
+        ip.data_masked_, ip.data_masked_sqzd_ = self.data, self.data_sqzd
+        ip.cov_masked_, ip.inv_cov_masked_ = self.cov, self.inv_cov
+        ip.cov_masked_sqzd_, ip.inv_cov_masked_sqzd_ = self.cov_sqzd, self.inv_cov_sqzd
+        ip.is_mask_set_ = ip.is_data_set_ = ip.is_inv_cov_set_ = True

@@ -64,6 +64,26 @@ from pycosmolike.legacy.cosmolike.covariances import (
 # using spdlog::critical; using std::exit).
 
 
+@accel.njit
+def _spectra_matrix_cov_nb(triangular, nfield, spectra):
+    """Numba kernel of covariance_limber_spectra's copy of the pairs' spectra into the [ell][field][field] layout:
+    spectra[node][first][second] = spectra[node][second][first] = triangular[pair][node], the pairs in the upper
+    triangle's order (first, then second >= first), one multipole after another, so that the writes run through
+    the output's memory in order.
+
+    Parameters: triangular [npair][nell]; nfield; spectra [nell][nfield][nfield], written.
+    Returns: nothing.
+    """
+    for node in range(spectra.shape[0]):
+        pair = 0
+        for first in range(nfield):
+            for second in range(first, nfield):
+                value = triangular[pair, node]
+                spectra[node, first, second] = value
+                spectra[node, second, first] = value
+                pair += 1
+
+
 # ---------------------------------------------------------------------------
 # Expose covariance-owned spectra and their radial inputs as NumPy arrays.
 #
@@ -174,7 +194,12 @@ def covariance_limber_spectra(ell: np.ndarray, a_edges: np.ndarray, nquad: int, 
 
     # C accepts only finite ell >= 1, where the shear spin factor
     # sqrt[(ell-1)ell(ell+1)(ell+2)] is real; check every entry here (C lines 134-143).
-    for index in range(ell.size):
+    if accel.USE_NUMBA and ell.dtype == np.float64:  # the loop below as one test of the whole array
+        if np.any(~np.isfinite(ell) | (ell < 1.0)):
+            log.spdlog_critical("{}: ell must contain finite values >= 1",
+                                "covariance_limber_spectra")
+            raise SystemExit(1)
+    for index in range(0 if accel.USE_NUMBA and ell.dtype == np.float64 else ell.size):
         if (not math.isfinite(ell.reshape(-1)[index])
                 or ell.reshape(-1)[index] < 1.0):
             log.spdlog_critical("{}: ell must contain finite values >= 1",
@@ -231,7 +256,12 @@ def covariance_limber_spectra(ell: np.ndarray, a_edges: np.ndarray, nquad: int, 
         # The correction is tabulated at integer multipoles 2..lmax and C
         # reads the entry (int) ell - 2. A fractional ell in that range would
         # silently receive the correction of a neighboring integer (C lines 195-207).
-        for index in range(ell.size):
+        if accel.USE_NUMBA and ell.dtype == np.float64:  # the loop below as one test of the whole array
+            if np.any((ell <= nonlimber_lmax) & (ell >= 2.0) & (ell != np.floor(ell))):
+                log.spdlog_critical("{}: non-Limber correction requires integer "
+                                    "ell below its cutoff", "covariance_limber_spectra")
+                raise SystemExit(1)
+        for index in range(0 if accel.USE_NUMBA and ell.dtype == np.float64 else ell.size):
             value = ell.reshape(-1)[index]
             if (value <= nonlimber_lmax
                     and value >= 2.0
@@ -319,16 +349,12 @@ def covariance_limber_spectra(ell: np.ndarray, a_edges: np.ndarray, nquad: int, 
         # iteration of the inner loop copies one multipole of that pair into
         # the [ell][field][field] layout, at both (first,second) and its mirror
         # (C lines 283-299).
-        for first in range(nfield):
+        if accel.USE_NUMBA:  # the same copies by a kernel, multipole by multipole (accel.py)
+            _spectra_matrix_cov_nb(accel.rows_2d(rows, npair, nell), nfield, spectra)
+            if b_triangular is not None:
+                _spectra_matrix_cov_nb(accel.rows_2d(b_triangular, npair, nell), nfield, b_spectra)
+        for first in range(0 if accel.USE_NUMBA else nfield):
             for second in range(first, nfield):
-                if accel.USE_NUMBA:  # the same copies by NumPy
-                    spectra[:, first, second] = rows[pair][:nell]
-                    spectra[:, second, first] = rows[pair][:nell]
-                    if b_triangular is not None:
-                        b_spectra[:, first, second] = b_triangular[pair][:nell]
-                        b_spectra[:, second, first] = b_triangular[pair][:nell]
-                    pair += 1
-                    continue
                 for node in range(nell):
                     spectra[node, first, second] = rows[pair][node]
                     spectra[node, second, first] = rows[pair][node]
@@ -353,7 +379,13 @@ def covariance_limber_spectra(ell: np.ndarray, a_edges: np.ndarray, nquad: int, 
         # Each iteration copies every geometry and window role at one radial
         # node from the C snapshot, which free_radial_cov releases at return
         # (C lines 312-324).
-        for node in range(radial.nnode):
+        if accel.USE_NUMBA:  # the copies below, role by role (the same values)
+            for role in range(4):
+                geometry[role, :] = radial.geometry[role][:radial.nnode]
+            for role in range(3):
+                for field in range(nfield):
+                    windows[role, field, :] = radial.window[role][field][:radial.nnode]
+        for node in range(0 if accel.USE_NUMBA else radial.nnode):
             for role in range(4):
                 geometry[role, node] = radial.geometry[role][node]
             for role in range(3):

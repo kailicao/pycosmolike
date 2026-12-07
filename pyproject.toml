@@ -15,9 +15,13 @@ dependencies = ["numpy", "scipy"]
 [project.optional-dependencies]
 accel = ["numba", "llvmlite"]  # the covariance's compiled kernels (legacy/accel.py)
 hdf5 = ["h5py"]  # legacy/hdf5.py, for HDF5 inputs
+yaml = ["pyyaml"]  # Config.from_yaml
 
 [tool.setuptools.packages.find]
 include = ["pycosmolike*"]
+
+[tool.setuptools.package-data]
+pycosmolike = ["configs/*.yaml"]  # the run configurations (Config.from_yaml, Config.roman_real)
 
 # Lint settings (ruff). The translation keeps CosmoLike's names, in their case (N rules not selected), and allows
 # several statements on one line (E701, E702), so that a line can mirror a C line that does the same; lines may run

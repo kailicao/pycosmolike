@@ -586,6 +586,10 @@ def _tree_averages_cov_nb(k0, k1, pk0, pk1, corner, weight, ps, average):
     (the angle-independent pieces of G, the angular sums of P_s, P_s G and P_s G^2 with the same fused
     multiply-adds, fmsub as fma(2/7, sum, -correction) and fnmadd as fma(-mu, slope, base)), then the analytic F2/F3
     terms, in the plain loop's operations and order.
+    The pairs are taken four at a time: G and the weighted power of each at every node into work rows (a loop with
+    no sum in it, which the compiler can vectorize), then the twelve sums advanced together node by node, so that
+    one pair's additions do not wait for another's; each sum still adds its own terms in the nodes' order. A last
+    group short of four repeats its last pair in the spare lanes, whose sums are not written.
 
     Parameters: k0, k1 [npair], K and Q; pk0, pk1 [npair], P_K and P_Q; corner, weight [nangle]; ps [npair][nangle];
         average [3][npair], written.
@@ -593,54 +597,118 @@ def _tree_averages_cov_nb(k0, k1, pk0, pk1, corner, weight, ps, average):
     """
     npair = k0.shape[0]
     nangle = corner.shape[0]
-    for pair in range(npair):
-        K = k0[pair]
-        Q = k1[pair]
-        PK = pk0[pair]
-        PQ = pk1[pair]
-        diff = Q-K
-        diff2 = diff*diff
-        kq = K*Q
-        twokq = 2.0*kq
-        power_sum = PK+PQ
-        base = (-1.0/28.0)*power_sum
-        k_pq_over_q = (K*PQ)/Q
-        q_pk_over_k = (Q*PK)/K
-        ratio_sum = k_pq_over_q+q_pk_over_k
-        slope = 0.5*ratio_sum
-        power_diff = PQ-PK
-        sum_kq = Q+K
-        square_diff = diff*sum_kq
-        correction_product = square_diff*power_diff
-        correction = 0.25*correction_product
-        sum_p = 0.0
-        sum_b = 0.0
-        sum_t = 0.0
-        row = ps[pair]
+    g_rows = np.empty((4, nangle))
+    w_rows = np.empty((4, nangle))
+    for first_pair in range(0, npair, 4):
+        for lane in range(4):
+            pair = min(first_pair + lane, npair - 1)
+            K = k0[pair]
+            Q = k1[pair]
+            PK = pk0[pair]
+            PQ = pk1[pair]
+            diff = Q-K
+            diff2 = diff*diff
+            kq = K*Q
+            twokq = 2.0*kq
+            power_sum = PK+PQ
+            base = (-1.0/28.0)*power_sum
+            k_pq_over_q = (K*PQ)/Q
+            q_pk_over_k = (Q*PK)/K
+            ratio_sum = k_pq_over_q+q_pk_over_k
+            slope = 0.5*ratio_sum
+            power_diff = PQ-PK
+            sum_kq = Q+K
+            square_diff = diff*sum_kq
+            correction_product = square_diff*power_diff
+            correction = 0.25*correction_product
+            row = ps[pair]
+            g_row = g_rows[lane]
+            w_row = w_rows[lane]
+            for node in range(nangle):
+                c = corner[node]
+                mu = corner[node]-1.0
+                s2 = accel.fma(twokq, c, diff2)
+                proj_q = accel.fma(K, c, diff)
+                qc = Q*c
+                proj_k = qc-diff
+                term_q = PQ*(proj_q*proj_q)
+                term_k = PK*(proj_k*proj_k)
+                projection_sum = term_q+term_k
+                numerator = accel.fma(2.0/7.0, projection_sum, -correction)
+                regular = accel.fma(-mu, slope, base)
+                fraction = numerator/s2
+                g_row[node] = regular+fraction
+                w_row[node] = weight[node]*row[node]
+        sum_p0 = 0.0
+        sum_b0 = 0.0
+        sum_t0 = 0.0
+        sum_p1 = 0.0
+        sum_b1 = 0.0
+        sum_t1 = 0.0
+        sum_p2 = 0.0
+        sum_b2 = 0.0
+        sum_t2 = 0.0
+        sum_p3 = 0.0
+        sum_b3 = 0.0
+        sum_t3 = 0.0
         for node in range(nangle):
-            c = corner[node]
-            mu = corner[node]-1.0
-            s2 = accel.fma(twokq, c, diff2)
-            proj_q = accel.fma(K, c, diff)
-            qc = Q*c
-            proj_k = qc-diff
-            term_q = PQ*(proj_q*proj_q)
-            term_k = PK*(proj_k*proj_k)
-            projection_sum = term_q+term_k
-            numerator = accel.fma(2.0/7.0, projection_sum, -correction)
-            regular = accel.fma(-mu, slope, base)
-            fraction = numerator/s2
-            g = regular+fraction
-            weighted_p = weight[node]*row[node]
-            g2 = g*g
-            sum_p = sum_p+weighted_p
-            sum_b = accel.fma(weighted_p, g, sum_b)
-            sum_t = accel.fma(weighted_p, g2, sum_t)
-        p = PK
-        q = PQ
-        first = _paired_f3_cov_nb(K, Q)
-        second = _paired_f3_cov_nb(Q, K)
-        average[0, pair] = sum_p
-        average[1, pair] = (12.0/7.0)*p*q+2.0*sum_b
-        average[2, pair] = (12.0*first*p*p*q+12.0*second*q*q*p
-                            + 8.0*sum_t)
+            weighted_p0 = w_rows[0, node]
+            g0 = g_rows[0, node]
+            weighted_p1 = w_rows[1, node]
+            g1 = g_rows[1, node]
+            weighted_p2 = w_rows[2, node]
+            g2 = g_rows[2, node]
+            weighted_p3 = w_rows[3, node]
+            g3 = g_rows[3, node]
+            sum_p0 = sum_p0+weighted_p0
+            sum_b0 = accel.fma(weighted_p0, g0, sum_b0)
+            sum_t0 = accel.fma(weighted_p0, g0*g0, sum_t0)
+            sum_p1 = sum_p1+weighted_p1
+            sum_b1 = accel.fma(weighted_p1, g1, sum_b1)
+            sum_t1 = accel.fma(weighted_p1, g1*g1, sum_t1)
+            sum_p2 = sum_p2+weighted_p2
+            sum_b2 = accel.fma(weighted_p2, g2, sum_b2)
+            sum_t2 = accel.fma(weighted_p2, g2*g2, sum_t2)
+            sum_p3 = sum_p3+weighted_p3
+            sum_b3 = accel.fma(weighted_p3, g3, sum_b3)
+            sum_t3 = accel.fma(weighted_p3, g3*g3, sum_t3)
+        pair = first_pair
+        if pair < npair:
+            p = pk0[pair]
+            q = pk1[pair]
+            first = _paired_f3_cov_nb(k0[pair], k1[pair])
+            second = _paired_f3_cov_nb(k1[pair], k0[pair])
+            average[0, pair] = sum_p0
+            average[1, pair] = (12.0/7.0)*p*q+2.0*sum_b0
+            average[2, pair] = (12.0*first*p*p*q+12.0*second*q*q*p
+                                + 8.0*sum_t0)
+        pair = first_pair + 1
+        if pair < npair:
+            p = pk0[pair]
+            q = pk1[pair]
+            first = _paired_f3_cov_nb(k0[pair], k1[pair])
+            second = _paired_f3_cov_nb(k1[pair], k0[pair])
+            average[0, pair] = sum_p1
+            average[1, pair] = (12.0/7.0)*p*q+2.0*sum_b1
+            average[2, pair] = (12.0*first*p*p*q+12.0*second*q*q*p
+                                + 8.0*sum_t1)
+        pair = first_pair + 2
+        if pair < npair:
+            p = pk0[pair]
+            q = pk1[pair]
+            first = _paired_f3_cov_nb(k0[pair], k1[pair])
+            second = _paired_f3_cov_nb(k1[pair], k0[pair])
+            average[0, pair] = sum_p2
+            average[1, pair] = (12.0/7.0)*p*q+2.0*sum_b2
+            average[2, pair] = (12.0*first*p*p*q+12.0*second*q*q*p
+                                + 8.0*sum_t2)
+        pair = first_pair + 3
+        if pair < npair:
+            p = pk0[pair]
+            q = pk1[pair]
+            first = _paired_f3_cov_nb(k0[pair], k1[pair])
+            second = _paired_f3_cov_nb(k1[pair], k0[pair])
+            average[0, pair] = sum_p3
+            average[1, pair] = (12.0/7.0)*p*q+2.0*sum_b3
+            average[2, pair] = (12.0*first*p*p*q+12.0*second*q*q*p
+                                + 8.0*sum_t3)

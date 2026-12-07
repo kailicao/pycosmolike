@@ -35,6 +35,9 @@ Set it before the interface is initialized, either in Python,
 or, for scripts run as separate processes, through the environment (`PYCOSMOLIKE_VERSION=dc1`), which is read when
 this module is first imported. The translated code reads the setting when it runs, not when it is imported, but its
 caches are not keyed on it: Changing it after a data vector has been computed in the same process is not supported.
+The object-oriented classes take the version from their configuration (`Config.accuracy.cosmolike_version`, by
+default this setting when the configuration is made); `Model`'s setup writes it here, and the model raises if it is
+changed afterwards.
 """
 import os
 

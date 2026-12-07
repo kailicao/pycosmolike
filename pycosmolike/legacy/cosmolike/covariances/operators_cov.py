@@ -351,6 +351,13 @@ def realspace_operator_cov(nbin: int, edges_rad: np.ndarray, ell_max: int, nquad
 
         # Store A_n, B_n and C_n for advancing this probe's polynomial by one
         # degree, plus the normalization mapping that degree to physical ell.
+        if accel.USE_NUMBA and isinstance(coefficient, np.ndarray):
+            # The Numba kernel of the loop below (accel.py).
+            _realspace_operator_cov_coefficients_nb(float(alpha[probe]), float(beta[probe]),
+                                                    probe == gaussian_cov.GAMMA_T_COV, first_ell,
+                                                    ell_max-first_ell+1, coefficient[probe])
+            continue
+
         for degree in range(ell_max-first_ell+1):
             n = float(degree)
             twice = 2.0*n+sum
@@ -732,11 +739,43 @@ def bandpower_operator_cov(nband: int, ell_min: int, nell: int, first: np.ndarra
 
 
 @accel.njit
+def _realspace_operator_cov_coefficients_nb(alpha, beta, is_gamma_t, first_ell, ndegree, coefficient):
+    """Numba kernel of realspace_operator_cov's coefficients for one probe: A_n, B_n, C_n of the Jacobi recurrence
+    (DLMF 18.9.2) and the normalization at ell = n + first_ell, in the plain loop's operations and order.
+
+    Parameters: alpha, beta, the Jacobi indices of the probe; is_gamma_t (the probe takes the square-root
+        factor); first_ell; ndegree; coefficient [4][>=ndegree], written.
+    Returns: nothing.
+    """
+    sum = alpha+beta
+    difference = alpha-beta
+    for degree in range(ndegree):
+        n = float(degree)
+        twice = 2.0*n+sum
+        denominator = 2.0*(n+1.0)*(n+sum+1.0)
+        coefficient[0, degree] = (twice+1.0)*(twice+2.0)/denominator
+        if degree == 0:
+            coefficient[1, degree] = difference/2.0
+            coefficient[2, degree] = 0.0
+        else:
+            coefficient[1, degree] = (difference*sum*(twice+1.0)
+                                      / (denominator*twice))
+            coefficient[2, degree] = (2.0*(n+alpha)*(n+beta)
+                                      * (twice+2.0)/(denominator*twice))
+        ell = float(degree+first_ell)
+        normalization = (2.0*ell+1.0)/(4.0*math.pi)
+        if is_gamma_t:
+            normalization *= math.sqrt((ell+2.0)*(ell+1.0)/(ell*(ell-1.0)))
+        coefficient[3, degree] = normalization
+
+
+@accel.njit
 def _realspace_operator_cov_nb(coefficient, cosine, weight, previous, current, nnode, first_ell, ndegree, output):
     """Numba kernel of realspace_operator_cov's Jacobi recurrence for one probe and bin: at each degree, the
     weighted sum of the current polynomial over the angular nodes, accumulated in two lanes (even and odd nodes,
     as the C's two-lane SIMD loop), then the next polynomial by the three-term recurrence with its fused
-    multiply-adds, in the plain loop's operations and order.
+    multiply-adds, each value by the plain loop's operations. The sum and the recurrence are two passes over the
+    nodes (the plain loop takes them node pair by node pair; the recurrence of a node reads nothing of another).
 
     Parameters: coefficient [4][ndegree] (a, b, c, and the normalization); cosine, weight [nnode]; previous,
         current [nnode], set by the caller (0 and 1) and overwritten; nnode (even); first_ell; ndegree;
@@ -752,11 +791,10 @@ def _realspace_operator_cov_nb(coefficient, cosine, weight, previous, current, n
         for node in range(0, nnode, 2):
             sum0 = accel.fma(weight[node], current[node], sum0)
             sum1 = accel.fma(weight[node+1], current[node+1], sum1)
-            for lane in range(2):
-                q = node+lane
-                linear = accel.fma(a, cosine[q], b)
-                backward = c*previous[q]
-                following = accel.fma(linear, current[q], -backward)
-                previous[q] = current[q]
-                current[q] = following
+        for q in range(nnode):
+            linear = accel.fma(a, cosine[q], b)
+            backward = c*previous[q]
+            following = accel.fma(linear, current[q], -backward)
+            previous[q] = current[q]
+            current[q] = following
         output[degree+first_ell] = (sum0+sum1)*coefficient[3, degree]

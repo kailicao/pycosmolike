@@ -2789,14 +2789,52 @@ def _g_tomo_table_nb(nbin, Na, x, amin, da, nz_args, chi_args, Pint, Qint, table
         and table [nbin][>=N_a], written.
     Returns: True, or False on chi <= 0 (the plain loop's fatal error).
     """
+    # The distance at each step of the fine grid is the same for every bin: read once. n(z) of a bin is formed in two
+    # passes over the steps (the brackets and the table's entries into work rows, then the cubic as a plain loop),
+    # each value by nz_source_photoz's own operations (its midpoint path), written out.
+    fine, zmin_fine, inv_dz_fine, nzbins_fine, shift = nz_args
+    chi_row = np.empty(Na)
+    for i in range(Na):
+        chi_row[i] = cosmo3D._chi_all_nb(amin + i*da, chi_args)[0]
+    for i in range(Na):
+        if not (chi_row[i] > 0.0):
+            return False
+    t = np.empty((6, Na))
+    zhi = zmin_fine + (nzbins_fine - 1) / inv_dz_fine
+    dx = 1.0 / inv_dz_fine
     for j in range(nbin):
+        sh = shift[j]
         for i in range(Na):
             a = amin + i*da
-            Pint[j, i] = _nz_source_photoz_nb(1./a-1., j, nz_args) / (a * a)
-            c = cosmo3D._chi_all_nb(amin + i*da, chi_args)[0]
-            if not (c > 0.0):
-                return False
-            Qint[j, i] = Pint[j, i] / c
+            zz = (1./a-1.) - sh
+            if zz <= zmin_fine or zz >= zhi:
+                t[0, i] = 0.0
+                t[1, i] = 0.0
+                t[2, i] = 0.0
+                t[3, i] = 0.0
+                t[4, i] = 0.0
+                t[5, i] = -1.0
+            else:
+                r = (zz - zmin_fine) * inv_dz_fine
+                index = int(r)
+                t[0, i] = fine[0, j+1, index]
+                t[1, i] = fine[0, j+1, index+1]
+                t[2, i] = fine[1, j+1, index]
+                t[3, i] = fine[1, j+1, index+1]
+                t[4, i] = (r - index) * dx
+                t[5, i] = 1.0
+        for i in range(Na):
+            a = amin + i*da
+            delx = t[4, i]
+            dy = t[1, i] - t[0, i]
+            c_i = t[2, i]
+            c_i1 = t[3, i]
+            b = (dy * inv_dz_fine) - dx * (c_i1 + 2.0 * c_i) / 3.0
+            d = (c_i1 - c_i) / (3.0 * dx)
+            res = t[0, i] + delx * (b + delx * (c_i + delx * d))
+            res = res if t[5, i] > 0.0 else 0.0
+            Pint[j, i] = res / (a * a)
+            Qint[j, i] = Pint[j, i] / chi_row[i]
     for j in range(nbin):
         P = 0.0
         Q = 0.0
@@ -2806,7 +2844,7 @@ def _g_tomo_table_nb(nbin, Na, x, amin, da, nz_args, chi_args, Pint, Qint, table
             Q += 0.5 * da * (Qint[j, i-1] + Qint[j, i])
             if i % x == 0:
                 k = i // x
-                table[j, k] = P - cosmo3D._chi_all_nb(amin+i*da, chi_args)[0] * Q
+                table[j, k] = P - chi_row[i] * Q
     return True
 
 
@@ -2817,22 +2855,63 @@ def _g_lens_table_nb(nbin, Na, x, amin, da, nz_args, chi_args, Pint, Qint, table
 
     Parameters: as _g_tomo_table_nb's, nz_args those of nz_lens_photoz. Returns: nothing.
     """
+    # The distance at each step of the fine grid is the same for every bin: read once. n(z) of a bin is formed in two
+    # passes over the steps (the brackets and the table's entries into work rows, then the cubic as a plain loop),
+    # each value by nz_lens_photoz's own operations (its midpoint path), written out.
+    fine, zmin_fine, inv_dz_fine, nzbins_fine, shift, stretch, zmean = nz_args
+    chi_row = np.empty(Na)
+    for i in range(Na):
+        chi_row[i] = cosmo3D._chi_all_nb(amin + i * da, chi_args)[0]
+    t = np.empty((6, Na))
+    zhi = zmin_fine + (nzbins_fine - 1) / inv_dz_fine
+    dx = 1.0 / inv_dz_fine
     for j in range(nbin):
+        sh = shift[j]
+        st = stretch[j]
+        zm = zmean[j]
         for i in range(Na):
             ap = amin + i * da
             z = 1.0/ap - 1.0
-            Pint[j, i] = _nz_lens_photoz_nb(z, j, nz_args) / (ap * ap)
-            Qint[j, i] = Pint[j, i] / cosmo3D._chi_all_nb(amin + i * da, chi_args)[0]
+            zz = (z - sh - zm) / st + zm
+            if zz <= zmin_fine or zz >= zhi:
+                t[0, i] = 0.0
+                t[1, i] = 0.0
+                t[2, i] = 0.0
+                t[3, i] = 0.0
+                t[4, i] = 0.0
+                t[5, i] = -1.0
+            else:
+                r = (zz - zmin_fine) * inv_dz_fine
+                index = int(r)
+                t[0, i] = fine[0, j+1, index]
+                t[1, i] = fine[0, j+1, index+1]
+                t[2, i] = fine[1, j+1, index]
+                t[3, i] = fine[1, j+1, index+1]
+                t[4, i] = (r - index) * dx
+                t[5, i] = 1.0
+        for i in range(Na):
+            ap = amin + i * da
+            delx = t[4, i]
+            dy = t[1, i] - t[0, i]
+            c_i = t[2, i]
+            c_i1 = t[3, i]
+            b = (dy * inv_dz_fine) - dx * (c_i1 + 2.0 * c_i) / 3.0
+            d = (c_i1 - c_i) / (3.0 * dx)
+            res = t[0, i] + delx * (b + delx * (c_i + delx * d))
+            res = res / st
+            res = res if t[5, i] > 0.0 else 0.0
+            Pint[j, i] = res / (ap * ap)
+            Qint[j, i] = Pint[j, i] / chi_row[i]
     for j in range(nbin):
         P = 0.0
         Q = 0.0
-        table[j, 0] = P - cosmo3D._chi_all_nb(amin, chi_args)[0] * Q
+        table[j, 0] = P - chi_row[0] * Q
         for i in range(1, Na):
             P += 0.5 * da * (Pint[j, i-1] + Pint[j, i])
             Q += 0.5 * da * (Qint[j, i-1] + Qint[j, i])
             if i % x == 0:
                 k = i // x
-                table[j, k] = P - cosmo3D._chi_all_nb(amin + i * da, chi_args)[0] * Q
+                table[j, k] = P - chi_row[i] * Q
 
 
 # The static locals of g_cmb (C lines 2680-2682), with C's initial values.

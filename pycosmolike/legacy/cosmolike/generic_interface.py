@@ -852,6 +852,12 @@ def compute_data_vector_Mx2pt_N_starts(N: int, M: int, ord: np.ndarray) -> np.nd
     return start
 
 
+def _block_in_mask(survey: "IP", start: int, extent: int) -> bool:
+    """Not in the C: whether the entries start..start+extent-1 all lie inside the mask and below like.Ndata, so that
+    IP.get_mask would accept every one of them and a block can be read from the mask as a slice."""
+    return 0 <= start and start + extent <= min(int(survey.mask_.size), int(structs.like.Ndata))
+
+
 # ---------------------------------------------------------------------------
 # Apply shear calibration (and optionally the gs point mass) to one
 # probe block of a theory vector, and hard-zero its masked entries.
@@ -904,7 +910,22 @@ def add_calib_and_set_mask_X_N(N: int, M: int, P: int, dv: np.ndarray, start: in
     # ss: two calibration factors; in real space the xi- half-block too (header lines 1095-1122).
     if 0 == M:
         if 1 == structs.like.probe[structs.PROBE_SS]:
-            for nz in range(structs.tomo.shear_Npowerspectra):
+            # Not in the C: on the Numba path each pair's bins as array operations, in place of the loop below (each
+            # element by the same operations; skipped unless the block lies inside the mask).
+            rows = accel.USE_NUMBA and _block_in_mask(
+                survey, start, (2 if N == 0 else 1)*int(Nlen[N])*structs.tomo.shear_Npowerspectra)
+            for nz in range(structs.tomo.shear_Npowerspectra if rows else 0):
+                z1 = redshift_spline.Z1(nz)
+                z2 = redshift_spline.Z2(nz)
+                factor = ((1.0 + structs.nuisance.shear_calibration_m[z1]) *
+                          (1.0 + structs.nuisance.shear_calibration_m[z2]))
+                for half in range(2 if N == 0 else 1):
+                    first = start + int(Nlen[N])*nz + half*int(Nlen[N])*structs.tomo.shear_Npowerspectra
+                    sel = survey.mask_[first:first + int(Nlen[N])] != 0
+                    block = dv[first:first + int(Nlen[N])]
+                    block[sel] *= factor
+                    block[~sel] = 0.0
+            for nz in range(0 if rows else structs.tomo.shear_Npowerspectra):
                 z1 = redshift_spline.Z1(nz)
                 z2 = redshift_spline.Z2(nz)
                 for i in range(Nlen[N]):
@@ -926,7 +947,24 @@ def add_calib_and_set_mask_X_N(N: int, M: int, P: int, dv: np.ndarray, start: in
     elif 1 == M:
         theta_once = None
         if 1 == structs.like.probe[structs.PROBE_GS]:
-            for nz in range(structs.tomo.ggl_Npowerspectra):
+            # Not in the C: on the Numba path each pair's bins as array operations, in place of the loop below (each
+            # element by the same operations, PointMass.get_pm's included, which takes the angles as an array;
+            # skipped unless the block lies inside the mask).
+            rows = accel.USE_NUMBA and _block_in_mask(survey, start, int(Nlen[N])*structs.tomo.ggl_Npowerspectra)
+            for nz in range(structs.tomo.ggl_Npowerspectra if rows else 0):
+                zs = redshift_spline.ZS(nz)
+                first = start + int(Nlen[N])*nz
+                sel = survey.mask_[first:first + int(Nlen[N])] != 0
+                block = dv[first:first + int(Nlen[N])]
+                if 0 == N and 1 == P and sel.any():
+                    if theta_once is None:
+                        theta_once = compute_binning_real_space()
+                    theta = np.asarray(theta_once, dtype=np.float64)[:int(Nlen[N])]
+                    zl = redshift_spline.ZL(nz)
+                    block[sel] += PointMass.get_instance().get_pm(zl, zs, theta[sel])
+                block[sel] *= (1.0+structs.nuisance.shear_calibration_m[zs])
+                block[~sel] = 0.0
+            for nz in range(0 if rows else structs.tomo.ggl_Npowerspectra):
                 zs = redshift_spline.ZS(nz)
                 for i in range(Nlen[N]):
                     index = start + Nlen[N]*nz + i
@@ -1082,7 +1120,19 @@ def compute_X_N_masked(N: int, M: int, dv: np.ndarray, start: int) -> None:
     if 0 == M:
         if 1 == structs.like.probe[structs.PROBE_SS]:
             if 0 == N:
-                for nz in range(structs.tomo.shear_Npowerspectra):
+                # Not in the C: on the Numba path each pair's bins in one read (cosmo2D.xi_pm_tomo_row), in place of
+                # the loop below (the same values; skipped unless the block lies inside the mask).
+                nth = int(Nlen[N])
+                rows = accel.USE_NUMBA and _block_in_mask(survey, start, 2*nth*structs.tomo.shear_Npowerspectra)
+                for nz in range(structs.tomo.shear_Npowerspectra if rows else 0):
+                    z1 = redshift_spline.Z1(nz)
+                    z2 = redshift_spline.Z2(nz)
+                    for pm in (1, -1):
+                        first = start + nth*nz + (0 if pm > 0 else nth*structs.tomo.shear_Npowerspectra)
+                        sel = survey.mask_[first:first + nth] != 0
+                        if sel.any():
+                            dv[first:first + nth][sel] = cosmo2D.xi_pm_tomo_row(pm, int(np.argmax(sel)), z1, z2, 1)[sel]
+                for nz in range(0 if rows else structs.tomo.shear_Npowerspectra):
                     z1 = redshift_spline.Z1(nz)
                     z2 = redshift_spline.Z2(nz)
                     for i in range(Nlen[N]):
@@ -1125,7 +1175,19 @@ def compute_X_N_masked(N: int, M: int, dv: np.ndarray, start: int) -> None:
     elif 1 == M:
         if 1 == structs.like.probe[structs.PROBE_GS]:
             if 0 == N:
-                for nz in range(structs.tomo.ggl_Npowerspectra):
+                # Not in the C: on the Numba path each pair's bins in one read (cosmo2D.w_gammat_tomo_row), in place of
+                # the loop below (the same values; skipped unless the block lies inside the mask).
+                nth = int(Nlen[N])
+                rows = accel.USE_NUMBA and _block_in_mask(survey, start, nth*structs.tomo.ggl_Npowerspectra)
+                for nz in range(structs.tomo.ggl_Npowerspectra if rows else 0):
+                    zl = redshift_spline.ZL(nz)
+                    zs = redshift_spline.ZS(nz)
+                    first = start + nth*nz
+                    sel = survey.mask_[first:first + nth] != 0
+                    if sel.any():
+                        dv[first:first + nth][sel] = cosmo2D.w_gammat_tomo_row(
+                            int(np.argmax(sel)), zl, zs, structs.like.adopt_limber[structs.LIMBER_GS])[sel]
+                for nz in range(0 if rows else structs.tomo.ggl_Npowerspectra):
                     zl = redshift_spline.ZL(nz)
                     zs = redshift_spline.ZS(nz)
                     for i in range(Nlen[N]):
@@ -4152,6 +4214,10 @@ def set_distances(io_z: np.ndarray, io_chi: np.ndarray) -> None:
     cache_update = 0
     if structs.cosmology.chi_nz != int(io_z.size) or structs.cosmology.chi is None:
         cache_update = 1
+    elif accel.USE_NUMBA:  # the scan below as array comparisons
+        n = structs.cosmology.chi_nz
+        cache_update = (basics.fdiff_any(structs.cosmology.chi[0, :n], io_z) or
+                        basics.fdiff_any(structs.cosmology.chi[1, :n], io_chi))
     else:
         for i in range(structs.cosmology.chi_nz):
             if (basics.fdiff(structs.cosmology.chi[0, i], io_z[i]) or
@@ -4278,6 +4344,10 @@ def set_growth(io_z: np.ndarray, io_G: np.ndarray) -> None:
     cache_update = 0
     if structs.cosmology.G_nz != int(io_z.size) or structs.cosmology.G is None:
         cache_update = 1
+    elif accel.USE_NUMBA:  # the scan below as array comparisons
+        n = structs.cosmology.G_nz
+        cache_update = (basics.fdiff_any(structs.cosmology.G[0, :n], io_z) or
+                        basics.fdiff_any(structs.cosmology.G[1, :n], io_G))
     else:
         for i in range(structs.cosmology.G_nz):
             if basics.fdiff(structs.cosmology.G[0, i], io_z[i]) or basics.fdiff(structs.cosmology.G[1, i], io_G[i]):
@@ -4456,6 +4526,11 @@ def set_linear_power_spectrum(io_log10k: np.ndarray, io_z: np.ndarray, io_lnP: n
             structs.cosmology.lnPL_nz != int(io_z.size) or
             structs.cosmology.lnPL is None):
         cache_update = 1
+    elif accel.USE_NUMBA:  # the three scans below as array comparisons
+        nk, nz = structs.cosmology.lnPL_nk, structs.cosmology.lnPL_nz
+        cache_update = (basics.fdiff_any(structs.cosmology.lnPL[:nk, :nz], np.asarray(io_lnP).reshape(nk, nz)) or
+                        basics.fdiff_any(structs.cosmology.lnPL[:nk, nz], io_log10k) or
+                        basics.fdiff_any(structs.cosmology.lnPL[nk, :nz], io_z))
     else:
         for i in range(structs.cosmology.lnPL_nk):
             for j in range(structs.cosmology.lnPL_nz):
@@ -4615,6 +4690,8 @@ def set_linear_power_spectrum_cb(io_log10k: np.ndarray, io_z: np.ndarray, io_lnP
     goto_jump = False
     if structs.cosmology.lnPL_cb is None:
         cache_update = 1
+    elif accel.USE_NUMBA:  # the scan below as an array comparison
+        cache_update = basics.fdiff_any(structs.cosmology.lnPL_cb[:nk, :nz], np.asarray(io_lnP).reshape(nk, nz))
     else:
         for i in range(nk):
             for j in range(nz):
@@ -4721,6 +4798,11 @@ def set_non_linear_power_spectrum(io_log10k: np.ndarray, io_z: np.ndarray, io_ln
             structs.cosmology.lnP_nz != int(io_z.size) or
             structs.cosmology.lnP is None):
         cache_update = 1
+    elif accel.USE_NUMBA:  # the three scans below as array comparisons
+        nk, nz = structs.cosmology.lnP_nk, structs.cosmology.lnP_nz
+        cache_update = (basics.fdiff_any(structs.cosmology.lnP[:nk, :nz], np.asarray(io_lnP).reshape(nk, nz)) or
+                        basics.fdiff_any(structs.cosmology.lnP[:nk, nz], io_log10k) or
+                        basics.fdiff_any(structs.cosmology.lnP[nk, :nz], io_z))
     else:
         for i in range(structs.cosmology.lnP_nk):
             for j in range(structs.cosmology.lnP_nz):

@@ -80,8 +80,9 @@ def finite_cov(values: np.ndarray, name: str) -> None:
     count = values.size  # number of elements to check
     data = values.reshape(-1)  # borrowed contiguous array storage
 
-    if accel.USE_NUMBA:  # the Numba kernel of the scan below (accel.py)
-        if not _finite_cov_nb(data):
+    if accel.USE_NUMBA:  # the Numba kernels of the scan below (accel.py); a large array in one chunk per thread
+        if not (_finite_cov_chunks_nb(data, accel.threads()) if count >= FINITE_COV_PARALLEL_MIN
+                else _finite_cov_nb(data)):
             log.spdlog_critical("{}: {} must be finite", "finite_cov", name)
             raise SystemExit(1)
         return
@@ -101,6 +102,31 @@ def _finite_cov_nb(data):
     """
     for index in range(data.shape[0]):
         if not math.isfinite(data[index]):
+            return False
+    return True
+
+
+FINITE_COV_PARALLEL_MIN = 1 << 16  # arrays of this many elements or more are scanned in chunks, one per thread
+
+
+@accel.njit_parallel
+def _finite_cov_chunks_nb(data, nchunk):
+    """Parallel Numba kernel of finite_cov's scan for a large array: nchunk contiguous chunks spread over the
+    threads (accel.threads), each counting its elements that are not finite (an integer count, with no exit inside
+    the chunk, so the compiler can vectorize the scan); the answer does not depend on the number of threads.
+
+    Parameters: data [count], the values; nchunk. Returns: True if none is NaN or infinite.
+    """
+    n = data.shape[0]
+    bad = np.zeros(nchunk, dtype=np.int64)
+    for chunk in accel.prange(nchunk):
+        count = 0
+        for index in range(chunk*n//nchunk, (chunk+1)*n//nchunk):
+            if not math.isfinite(data[index]):
+                count += 1
+        bad[chunk] = count
+    for chunk in range(nchunk):
+        if bad[chunk] != 0:
             return False
     return True
 
@@ -886,6 +912,11 @@ def covariance_power(a: float, k: np.ndarray, linear: bool) -> np.ndarray:
     data = k.reshape(-1)  # borrowed contiguous wavenumber storage
 
     # (C lines 737-742.)
+    if accel.USE_NUMBA:  # the same test by NumPy
+        if np.any(data <= 0.0):
+            log.spdlog_critical("{}: power wavenumbers must be positive", "covariance_power")
+            raise SystemExit(1)
+        count = 0
     for index in range(count):
         if data[index] <= 0.0:
             log.spdlog_critical("{}: power wavenumbers must be positive", "covariance_power")

@@ -1010,6 +1010,32 @@ def gsl_sf_lngamma_complex_e(zr: float, zi: float, lnr: gsl_sf_result,
     return GSL_SUCCESS, lnr, arg
 
 
+def gsl_sf_lngamma_complex_array(zr: float, zi: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Not in GSL: gsl_sf_lngamma_complex_e for one real part zr > 0 and an array of imaginary parts zi, as two
+    arrays (log|Gamma(z)|, arg Gamma(z) in [-pi, pi]), each element the value the scalar routine returns
+    (scipy.special.loggamma evaluates an array's elements as it evaluates single numbers)."""
+    z = np.empty(len(zi), dtype=np.complex128)
+    z.real = zr
+    z.imag = zi
+    lg = scipy.special.loggamma(z)
+    return lg.real.copy(), _remainder_array(lg.imag, 2.0 * math.pi)
+
+
+def _remainder_array(x: np.ndarray, y: float) -> np.ndarray:
+    """Not in GSL: math.remainder(v, y) for every element v of x and a finite y > 0, by NumPy's elementwise
+    operations in the steps math.remainder takes (the exact fmod of the absolute values; the nearer of the two
+    multiples; in a tie the even one), so that each element is the value math.remainder returns; a NaN or an
+    infinity in x gives NaN where math.remainder gives NaN or raises. The steps follow CPython's m_remainder
+    (Modules/mathmodule.c; PSF License Agreement, in LICENSES/CPython-PSF-2.0.txt)."""
+    absx = np.abs(x)
+    with np.errstate(invalid="ignore"):
+        mod = np.fmod(absx, y)
+        c = y - mod
+        tie = mod - 2.0 * np.fmod(0.5 * (absx - mod), y)
+    r = np.where(mod < c, mod, np.where(mod > c, -c, tie))
+    return np.copysign(1.0, x) * r
+
+
 def gsl_sf_legendre_Pl_array(lmax: int, x: float, result_array: np.ndarray) -> int:
     """P_l(x) for l = 0 to lmax into result_array, in place, by the upward recurrence (l+1) P_{l+1} = (2l+1) x P_l -
     l P_{l-1}, from P_0 = 1 and P_1 = x.

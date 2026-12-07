@@ -1,0 +1,9 @@
+# The C builds
+
+The scripts that build CosmoLike's C for the comparisons with the translation: CoCoA's Roman real-space module (`build_c.sh`) and its Fourier-space module (`build_fourier.sh`), each out of tree, from the same sources and defines as the repository's `interface/MakefileCosmolike`, with the floating-point flags of a variant: `default` (as CoCoA builds, `-O3 -march=native`, strict IEEE, OpenMP), `nofma` (the same without fused multiply-adds), `O0` (unoptimized), and `fastmath` (deliberately reordered, not a valid build). `bash tools/c-builds/build_c.sh default` writes `<build folder>/c-default/cosmolike_roman_real_interface.so`, which `tests/driver.py` loads as `c:default`; `build_fourier.sh` writes `<build folder>/fourier/c-<variant>/`, which `tests/fourier_project.py` loads.
+
+## What they need
+
+- The checkouts of `cocoa-cosmolike-core` and `cocoa_roman_real` at the commits in the repository's README, in the checkouts' folder (`PYCOSMOLIKE_CHECKOUTS`); for the Fourier module, `cocoa_roman_fourier` cloned into the build folder (`PYCOSMOLIKE_BUILD`).
+- In the build folder: SIMDe (`simde/`) and carma (`carma/`), cloned (the references were built with SIMDe at 24fa542 and carma 0.8.0, 507bdf7; CoCoA's installation scripts pin others, `tests/README.md`). The scripts link the core's sources into `root/external_modules/code/` as CoCoA lays them out, and add the header `carma.h` that CoCoA installs.
+- GCC (the references: 13.2 and 13.3), pybind11, NumPy, Armadillo, GSL, FFTW, LAPACK, BLAS, ARPACK, HDF5 (the Ubuntu paths `/usr/include/hdf5/serial`), spdlog, and fmt. Libraries installed apart go into `<build folder>/root/.local/lib`, which the module's run path names; a computer whose compilers and libraries are not the system's sets them in `<build folder>/env.sh`, which the scripts source if present, with `BUILD` set to the build folder and `set -u` in force.

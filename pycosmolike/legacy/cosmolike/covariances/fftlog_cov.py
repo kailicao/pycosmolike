@@ -399,45 +399,62 @@ def fftlog_execute_cov(work: fftlog_workspace_cov, first: int, nell: int, wave: 
     # Workers store disjoint kernels; no Fourier sum is split among them.
     # The kernel table (C lines 370-415).
     # OpenMP: parallel for collapse(2) over (parity, node), schedule(static) (C line 377)
-    for parity in range(2):
-        for node in range(nfreq):
-            eta = 2.0*math.pi*node/period
-            s = 1.0+1j*eta
+    if accel.USE_NUMBA and first+1.0 > 0.0 and isinstance(work.kernel, np.ndarray):
+        # The array form of the loop below (accel.py): the log-gammas of all frequencies in one call each, the
+        # seeds from them, and the recurrence in one kernel.
+        etas = [2.0*math.pi*node/period for node in range(nfreq)]
+        half_eta = np.array(etas)/2.0
+        front = math.sqrt(math.pi)/2.0
+        log2 = math.log(2.0)
+        for parity in range(2):
+            numerator, numerator_phase = gsl.gsl_sf_lngamma_complex_array((first+parity+1.0)/2.0, half_eta)
+            denominator, denominator_phase = gsl.gsl_sf_lngamma_complex_array((first+parity+2.0)/2.0, -half_eta)
+            # The seeds stay in Python: cmath.exp takes its sine and cosine from the C library's separate routines,
+            # a kernel from its sincos, which can round differently (basics.cosmo_sincos).
+            seeds = np.array([front*cmath.exp(nv-dv+1j*(eta*log2+nph-dph)) for eta, nv, nph, dv, dph in
+                              zip(etas, numerator.tolist(), numerator_phase.tolist(), denominator.tolist(),
+                                  denominator_phase.tolist())])
+            _fftlog_execute_cov_mellin_nb(first, nell, nfreq, period, parity, seeds, work.kernel)
+    else:
+        for parity in range(2):
+            for node in range(nfreq):
+                eta = 2.0*math.pi*node/period
+                s = 1.0+1j*eta
 
-            # Seed l = first+parity from log-gamma: Gamma((l+1)/2) alone
-            # overflows a double above l ~ 342, and |Gamma| underflows at large
-            # eta (it decays like exp(-pi |eta|/4)), while the ratio of the two
-            # Gammas stays moderate. GSL returns ln Gamma(z) = ln|Gamma(z)| +
-            # i arg Gamma(z) as two results, for z = (l+s)/2 = (l+1)/2 + i eta/2
-            # and z = (l+3-s)/2 = (l+2)/2 - i eta/2.
-            # The two log-gammas (C lines 383-396).
-            numerator = gsl.gsl_sf_result()          # logarithmic gamma amplitude
-            numerator_phase = gsl.gsl_sf_result()    # gamma phase in radians
-            denominator = gsl.gsl_sf_result()        # logarithmic gamma amplitude
-            denominator_phase = gsl.gsl_sf_result()  # gamma phase in radians
-            _, numerator, numerator_phase = gsl.gsl_sf_lngamma_complex_e(
-                (first+parity+1.0)/2.0, eta/2.0, numerator, numerator_phase)
-            _, denominator, denominator_phase = gsl.gsl_sf_lngamma_complex_e(
-                (first+parity+2.0)/2.0, -eta/2.0, denominator, denominator_phase)
+                # Seed l = first+parity from log-gamma: Gamma((l+1)/2) alone
+                # overflows a double above l ~ 342, and |Gamma| underflows at large
+                # eta (it decays like exp(-pi |eta|/4)), while the ratio of the two
+                # Gammas stays moderate. GSL returns ln Gamma(z) = ln|Gamma(z)| +
+                # i arg Gamma(z) as two results, for z = (l+s)/2 = (l+1)/2 + i eta/2
+                # and z = (l+3-s)/2 = (l+2)/2 - i eta/2.
+                # The two log-gammas (C lines 383-396).
+                numerator = gsl.gsl_sf_result()          # logarithmic gamma amplitude
+                numerator_phase = gsl.gsl_sf_result()    # gamma phase in radians
+                denominator = gsl.gsl_sf_result()        # logarithmic gamma amplitude
+                denominator_phase = gsl.gsl_sf_result()  # gamma phase in radians
+                _, numerator, numerator_phase = gsl.gsl_sf_lngamma_complex_e(
+                    (first+parity+1.0)/2.0, eta/2.0, numerator, numerator_phase)
+                _, denominator, denominator_phase = gsl.gsl_sf_lngamma_complex_e(
+                    (first+parity+2.0)/2.0, -eta/2.0, denominator, denominator_phase)
 
-            # M_l(s) = sqrt(pi) 2^(s-2) Gamma((l+s)/2)/Gamma((l+3-s)/2), with
-            # 2^(s-2) = (1/2) exp(i eta ln 2): sqrt(pi)/2 is the real prefactor,
-            # eta ln 2 joins the gamma phases, and the amplitudes subtract.
-            # The seed (C lines 398-404).
-            mellin = (math.sqrt(math.pi)/2.0
-                      * cmath.exp(numerator.val-denominator.val
-                                  + 1j*(eta*math.log(2.0)+numerator_phase.val
-                                        - denominator_phase.val)))
+                # M_l(s) = sqrt(pi) 2^(s-2) Gamma((l+s)/2)/Gamma((l+3-s)/2), with
+                # 2^(s-2) = (1/2) exp(i eta ln 2): sqrt(pi)/2 is the real prefactor,
+                # eta ln 2 joins the gamma phases, and the amplitudes subtract.
+                # The seed (C lines 398-404).
+                mellin = (math.sqrt(math.pi)/2.0
+                          * cmath.exp(numerator.val-denominator.val
+                                      + 1j*(eta*math.log(2.0)+numerator_phase.val
+                                            - denominator_phase.val)))
 
-            # Store M_l for each multipole of this parity in the block, then
-            # advance to l+2 with M_(l+2)(s) = (l+s)/(l+3-s) M_l(s). A block of
-            # 16 takes at most seven steps from the exact seed.
-            # The recurrence (C lines 406-413); Python's complex division may round differently from C's (GCC's
-            # __divdc3, with scaling) in the last bits.
-            for index in range(parity, nell, 2):
-                ell = float(first+index)
-                work.kernel[index][node] = mellin
-                mellin *= (ell+s)/(ell+3.0-s)
+                # Store M_l for each multipole of this parity in the block, then
+                # advance to l+2 with M_(l+2)(s) = (l+s)/(l+3-s) M_l(s). A block of
+                # 16 takes at most seven steps from the exact seed.
+                # The recurrence (C lines 406-413); Python's complex division may round differently from C's (GCC's
+                # __divdc3, with scaling) in the last bits.
+                for index in range(parity, nell, 2):
+                    ell = float(first+index)
+                    work.kernel[index][node] = mellin
+                    mellin *= (ell+s)/(ell+3.0-s)
 
     # The reciprocal grid of each multipole. FFTLog's output has the same
     # logarithmic step as its input: k_q = k0*exp((q-extra)*dlnchi). Node
@@ -462,6 +479,7 @@ def fftlog_execute_cov(work: fftlog_workspace_cov, first: int, nell: int, wave: 
     # read-only.
     # One transform per (index, field) (C lines 430-545).
     # OpenMP: parallel for collapse(2) over (index, field), schedule(static) (C line 436)
+    shared = None  # for the Numba path: the factors all fields share at one multipole
     for index in range(nell):
         for field in range(work.nfield):
             id = 0
@@ -473,7 +491,7 @@ def fftlog_execute_cov(work: fftlog_workspace_cov, first: int, nell: int, wave: 
             ell = float(first+index)
             k0 = (ell+1.0)/chi_max
             phase_step = -2.0*math.pi*math.log(origin*k0)/period
-            rotation = cmath.exp(1j*phase_step)
+            rotation = basics.cexp_sincos(1j*phase_step)
             phase = complex(1.0)
 
             # Successive Fourier frequencies differ by a constant. Rotate the
@@ -481,14 +499,32 @@ def fftlog_execute_cov(work: fftlog_workspace_cov, first: int, nell: int, wave: 
             # reset it every 64 nodes to bound roundoff in that recurrence.
             # One iteration prepares the inverse coefficient of frequency node.
             # The inverse coefficients (C lines 452-480).
-            if accel.USE_NUMBA:  # the Numba kernel of the loop below (accel.py)
-                _fftlog_execute_cov_coeffs_nb(work.kernel[index], work.forward[field], work.scratch[id], nfreq,
-                                              ell, period, phase_step, int(work.inverse_power[field]),
-                                              FFTLOG_RSD_COV)
+            if accel.USE_NUMBA:
+                # The Numba kernels of the loop below (accel.py): what the fields share at this multipole (the three
+                # forms of the kernel and the phases) once, at the first field, then this field's row from them.
+                if field == 0:
+                    if shared is None:
+                        shared = np.empty((4, nfreq), dtype=np.complex128)
+                        batch_in = np.empty((work.nfield, nfreq), dtype=np.complex128)
+                        batch_out = np.empty((work.nfield, work.nfft))
+                    _fftlog_execute_cov_factors_nb(work.kernel[index], nfreq, ell, period, phase_step, shared)
+                power = int(work.inverse_power[field])
+                _fftlog_execute_cov_coeffs_nb(work.forward[field],
+                                              shared[0 if power == 0 else 2 if power == FFTLOG_RSD_COV else 1],
+                                              shared[3], batch_in[field], nfreq)
+                if field < work.nfield-1:
+                    continue
+                # The inverse transforms of all fields of this multipole in one batched call (each row's values are
+                # those of its own call), then each field's normalization, as below.
+                fftw.fftw_execute_dft_c2r_rows(work.inverse, batch_in, batch_out)
+                for done in range(work.nfield):
+                    _fftlog_execute_cov_scale_nb(batch_out[done][work.padding-work.extra:], wave[index],
+                                                 transfer[index][done], nk, float(work.nfft))
+                continue
             else:
                 for node in range(nfreq):
                     if node % 64 == 0:
-                        phase = cmath.exp(1j*(node*phase_step))
+                        phase = basics.cexp_sincos(1j*(node*phase_step))
 
                     # Density (p = 0) uses M_l(s) from the shared table. Lensing
                     # (p = 2) divides by (l+s-2)(l+3-s), which turns it into
@@ -609,6 +645,37 @@ def fftlog_free_cov(work: fftlog_workspace_cov) -> None:
 
 
 @accel.njit
+def _fftlog_execute_cov_mellin_nb(first, nell, nfreq, period, parity, seeds, kernel):
+    """Numba kernel of fftlog_execute_cov's table of Mellin kernels for one parity: at each frequency, the seed
+    stored for the first multipole of the parity and stepped up by two with M_(l+2)(s) = (l+s)/(l+3-s) M_l(s), in
+    the plain loop's operations and order. The complex division is written out as CPython's (the larger component
+    of the divisor divides first, then two real divisions), so that each quotient is the plain loop's.
+
+    Parameters: first, nell, nfreq, period: as there; parity (0 or 1); seeds [nfreq] (complex): M_l(s_j) at l =
+        first+parity; kernel [>=nell][nfreq] (complex), written at the multipoles of this parity.
+    Returns: nothing.
+    """
+    for node in range(nfreq):
+        eta = 2.0*math.pi*node/period
+        s = 1.0+1j*eta
+        mellin = seeds[node]
+        for index in range(parity, nell, 2):
+            ell = float(first+index)
+            kernel[index, node] = mellin
+            top = ell+s
+            bottom = ell+3.0-s
+            if abs(bottom.real) >= abs(bottom.imag):
+                ratio = bottom.imag/bottom.real
+                denom = bottom.real+bottom.imag*ratio
+                quotient = complex((top.real+top.imag*ratio)/denom, (top.imag-top.real*ratio)/denom)
+            else:
+                ratio = bottom.real/bottom.imag
+                denom = bottom.real*ratio+bottom.imag
+                quotient = complex((top.real*ratio+top.imag)/denom, (top.imag*ratio-top.real)/denom)
+            mellin *= quotient
+
+
+@accel.njit
 def _fftlog_execute_cov_waves_nb(first, nell, nk, extra, dlnchi, chi_max, wave):
     """Numba kernel of fftlog_execute_cov's k grids, in the plain loop's operations.
 
@@ -622,14 +689,13 @@ def _fftlog_execute_cov_waves_nb(first, nell, nk, extra, dlnchi, chi_max, wave):
 
 
 @accel.njit
-def _fftlog_execute_cov_coeffs_nb(kernel, forward, scratch, nfreq, ell, period, phase_step, inverse_power, rsd):
-    """Numba kernel of fftlog_execute_cov's coefficient loop for one field and multipole: the Mellin kernel (with
-    the lensing or RSD factor), times the field's forward transform and the output-grid phase, conjugated for the
-    complex-to-real inverse, the phase advanced by rotation and reset exactly every 64 nodes, in the plain loop's
-    operations and order.
+def _fftlog_execute_cov_factors_nb(kernel, nfreq, ell, period, phase_step, shared):
+    """Numba kernel of what fftlog_execute_cov's coefficient loop computes alike for every field at one multipole:
+    at each frequency the Mellin kernel as the density fields use it (shared[0]), divided by (l+s-2)(l+3-s) for
+    lensing (shared[1]), and that times (s-1)(s-2) for RSD (shared[2]), and the output-grid phase (shared[3]),
+    advanced by rotation and reset exactly every 64 nodes, in the plain loop's operations and order.
 
-    Parameters: kernel [nfreq] (complex); forward [nfreq] (complex); scratch [nfreq] (complex), written; nfreq;
-        ell; period; phase_step; inverse_power, the field's (0 density, else lensing or RSD); rsd, the RSD value.
+    Parameters: kernel [nfreq] (complex); nfreq; ell; period; phase_step; shared [4][nfreq] (complex), written.
     Returns: nothing.
     """
     rotation = cmath.exp(1j*phase_step)
@@ -638,13 +704,28 @@ def _fftlog_execute_cov_coeffs_nb(kernel, forward, scratch, nfreq, ell, period, 
         if node % 64 == 0:
             phase = cmath.exp(1j*(node*phase_step))
         value = kernel[node]
-        if inverse_power != 0:
-            s = 1.0+1j*(2.0*math.pi*node/period)
-            value /= (ell+s-2.0)*(ell+3.0-s)
-            if inverse_power == rsd:
-                value *= (s-1.0)*(s-2.0)
-        scratch[node] = (forward[node]*value*phase).conjugate()
+        shared[0, node] = value
+        s = 1.0+1j*(2.0*math.pi*node/period)
+        value /= (ell+s-2.0)*(ell+3.0-s)
+        shared[1, node] = value
+        value *= (s-1.0)*(s-2.0)
+        shared[2, node] = value
+        shared[3, node] = phase
         phase *= rotation
+
+
+@accel.njit
+def _fftlog_execute_cov_coeffs_nb(forward, value, phase, scratch, nfreq):
+    """Numba kernel of fftlog_execute_cov's coefficient loop for one field and multipole, from the factors of
+    _fftlog_execute_cov_factors_nb: the field's forward transform times its form of the kernel, times the phase,
+    conjugated for the complex-to-real inverse, in the plain loop's operations and order.
+
+    Parameters: forward [nfreq] (complex); value [nfreq] (complex), the kernel in the field's form; phase [nfreq]
+        (complex); scratch [nfreq] (complex), written; nfreq.
+    Returns: nothing.
+    """
+    for node in range(nfreq):
+        scratch[node] = (forward[node]*value[node]*phase[node]).conjugate()
 
 
 @accel.njit

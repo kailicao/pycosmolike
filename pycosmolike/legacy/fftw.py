@@ -18,7 +18,12 @@ caller that reads it afterwards would see other values. Planning with FFTW_ESTIM
 here.
 """
 
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
+
+from . import accel
 
 
 FFTW_FORWARD = -1
@@ -104,13 +109,50 @@ def fftw_execute_dft_c2r(p: fftw_plan, in_: np.ndarray, out: np.ndarray) -> None
     out[:n] = np.fft.irfft(x, n, norm="forward")
 
 
+def fftw_execute_dft_r2c_rows(p: fftw_plan, in_rows: np.ndarray, out_rows: np.ndarray) -> None:
+    """Not in FFTW: fftw_execute_dft_r2c on each row of in_rows (at least n columns) into the same row of out_rows
+    (complex128, at least n/2+1 columns), in one call of NumPy's real FFT along the last axis. Each row's values are
+    those of a call of fftw_execute_dft_r2c on that row (NumPy's pocketfft transforms the rows of a batch as it
+    transforms a single row; checked bit for bit on the transform sizes of the FFTLog)."""
+    n = p.n
+    out_rows[:, :n // 2 + 1] = np.fft.rfft(np.array(in_rows[:, :n], dtype=np.float64), n, axis=-1)
+
+
 def fftw_execute_dft_c2r_rows(p: fftw_plan, in_rows: np.ndarray, out_rows: np.ndarray) -> None:
     """Not in FFTW: fftw_execute_dft_c2r on each row of in_rows (complex128, at least n/2+1 columns) into the same row
     of out_rows (at least n columns), in one call of NumPy's inverse real FFT along the last axis. Each row's values
     are those of a call of fftw_execute_dft_c2r on that row (NumPy's pocketfft transforms the rows of a batch as it
-    transforms a single row; checked bit for bit on the transform sizes of the FFTLog)."""
+    transforms a single row; checked bit for bit on the transform sizes of the FFTLog). With more than one thread
+    (accel.threads(), on the Numba path), a batch of C2R_ROWS_THREADS_MIN elements or more is transformed in
+    contiguous chunks of rows, one per thread, with the same values (tests/test_kernels.py)."""
     n = p.n
-    out_rows[:, :n] = np.fft.irfft(in_rows[:, :n // 2 + 1], n, norm="forward", axis=-1)
+    rows = in_rows.shape[0]
+    parts = min(accel.threads(), rows) if accel.USE_NUMBA and rows * n >= C2R_ROWS_THREADS_MIN else 1
+    if parts <= 1:
+        out_rows[:, :n] = np.fft.irfft(in_rows[:, :n // 2 + 1], n, norm="forward", axis=-1)
+        return
+    edges = [rows * k // parts for k in range(parts + 1)]
+
+    def chunk(k: int) -> None:
+        out_rows[edges[k]:edges[k + 1], :n] = np.fft.irfft(in_rows[edges[k]:edges[k + 1], :n // 2 + 1], n,
+                                                           norm="forward", axis=-1)
+    list(_c2r_rows_pool(parts).map(chunk, range(parts)))
+
+
+C2R_ROWS_THREADS_MIN = 1 << 16  # elements (rows times n) from which a batch is transformed in threads
+_c2r_rows_pool_kept = None  # (process id, threads, the pool)
+
+
+def _c2r_rows_pool(threads: int) -> ThreadPoolExecutor:
+    """The thread pool of fftw_execute_dft_c2r_rows, made at the first use and again when the number of threads
+    changes or in a forked process (a pool's threads do not follow a fork)."""
+    global _c2r_rows_pool_kept
+    kept = _c2r_rows_pool_kept
+    if kept is None or kept[0] != os.getpid() or kept[1] != threads:
+        if kept is not None and kept[0] == os.getpid():
+            kept[2].shutdown(wait=True)
+        kept = _c2r_rows_pool_kept = (os.getpid(), threads, ThreadPoolExecutor(threads))
+    return kept[2]
 
 
 def fftw_execute(p: fftw_plan) -> None:

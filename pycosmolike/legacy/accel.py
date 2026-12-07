@@ -175,7 +175,9 @@ def cexp(z):
 
 @njit_inline
 def csin(z):
-    """cmath.sin(z) of a finite z: -i sinh(i z), as cmath computes it."""
+    """cmath.sin(z) of a finite z: -i sinh(i z), as cmath computes it. Under Numba, where sinh or cosh overflows
+    (|Im z| above about 711.5), this returns infinite parts, as the C library's csin does, except that a part whose
+    sine or cosine factor is zero comes out as NaN (glibc gives zero), which a caller leaves to the plain loop."""
     x = -z.imag
     y = z.real
     if abs(x) > _CM_LOG_LARGE_DOUBLE:

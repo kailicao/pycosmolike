@@ -166,6 +166,72 @@ def data_vector_cases(ci):
         gi.force_cache_update_test = forced
         return {"G": structs.cosmology.G.copy()}
 
+    def nodes():
+        # create_cosmo_nodes on four ranges of the scale factor (rules of 96, 64, 33, and 7 points; one to a = 1).
+        from pycosmolike.legacy import gsl
+        out = {}
+        for amin, amax, n in ((0.2, 0.999, 96), (0.3, 0.7, 64), (0.25, 1.0, 33), (0.5, 0.5001, 7)):
+            cn = cosmo2D.create_cosmo_nodes(amin, amax, gsl.gsl_integration_glfixed_table_alloc(n))
+            out[f"nodes [{amin}, {amax}], {n} points"] = np.array(cn.data)
+        return out
+
+    def finite():
+        # finite_cov's scan: small and large arrays (the large ones in chunks), clean or with one NaN or infinity.
+        from pycosmolike.legacy.cosmolike.covariances import components_interface_cov as cic
+        out = {}
+        for n in (1, 7, 4097, cic.FINITE_COV_PARALLEL_MIN - 1, cic.FINITE_COV_PARALLEL_MIN, 200001):
+            answers = []
+            for bad, where in ((None, 0), (np.nan, 0), (np.inf, n//2), (-np.inf, n - 1), (np.nan, n - 1)):
+                y = np.linspace(-3.0, 3.0, n)
+                if bad is not None:
+                    y[where] = bad
+                try:
+                    cic.finite_cov(y, "y")
+                    answers.append(1.0)
+                except SystemExit:
+                    answers.append(0.0)
+            out[f"finite_cov, {n} elements"] = np.array(answers)
+        return out
+
+    def remainder():
+        # gsl._remainder_array against math.remainder: random values, exact multiples, ties, zeros of both signs.
+        from pycosmolike.legacy import gsl
+        import math
+        two_pi = 2.0 * math.pi
+        r = np.random.default_rng(5)
+        x = np.concatenate([r.uniform(-4000.0, 4000.0, 20000), r.normal(0.0, 1e-3, 2000),
+                            two_pi * np.arange(-40, 41), two_pi * (np.arange(-40, 41) + 0.5),
+                            np.pi * np.arange(-9, 10), [0.0, -0.0, 5e-324, -5e-324, 1e300, -1e300]])
+        return {"math.remainder": np.array([math.remainder(v, two_pi) for v in x.tolist()]) if not accel.USE_NUMBA
+                else gsl._remainder_array(x, two_pi)}
+
+    def fft_rows():
+        # fftw_execute_dft_c2r_rows: batches below and above the size given to threads, against row-by-row calls.
+        from pycosmolike.legacy import fftw
+        r = np.random.default_rng(11)
+        out = {}
+        for rows, n in ((3, 1024), (16, 1512), (24, 4096), (7, 32768), (400, 1512), (1, 131072)):
+            spec = r.standard_normal((rows, n//2 + 1)) + 1j*r.standard_normal((rows, n//2 + 1))
+            spec *= np.exp(r.uniform(-30.0, 30.0, spec.shape))
+            plan = fftw.fftw_plan_dft_c2r_1d(n, None, None, fftw.FFTW_ESTIMATE)
+            got = np.empty((rows, n))
+            if accel.USE_NUMBA:
+                fftw.fftw_execute_dft_c2r_rows(plan, spec, got)
+            else:
+                for i in range(rows):
+                    fftw.fftw_execute_dft_c2r(plan, spec[i], got[i])
+            out[f"c2r, {rows} rows of {n}"] = got
+            x = r.standard_normal((rows, n))*np.exp(r.uniform(-30.0, 30.0, (rows, n)))
+            plan = fftw.fftw_plan_dft_r2c_1d(n, None, None, fftw.FFTW_ESTIMATE)
+            got = np.empty((rows, n//2 + 1), dtype=np.complex128)
+            if accel.USE_NUMBA:
+                fftw.fftw_execute_dft_r2c_rows(plan, x, got)
+            else:
+                for i in range(rows):
+                    fftw.fftw_execute_dft_r2c(plan, x[i], got[i])
+            out[f"r2c, {rows} rows of {n}"] = got
+        return out
+
     def scale_cuts():
         # The scale cuts' first calls (LMAX 3000): dlnxi_pm/dlnk (its bin-averaged kernels and the dC_ss/dlnk table,
         # upsampled by spline2d_upsample_uniform) and RF of C_ss (the dlnC_ss/dlnk table, upsampled the same way).
@@ -264,7 +330,9 @@ def data_vector_cases(ci):
     return [("limber_fill_interp", interp), ("legendre_sums, legendre_sums_xipm", sums),
             ("legendre_sums_filtered", sums_filtered), ("spline2d_upsample_uniform", spline2d),
             ("radial weight twins (W_kappa, W_source, W_mag, W_gal, IA, gb1, gbmag)", radial_twins),
-            ("set_growth (the growth rate)", growth),
+            ("set_growth (the growth rate)", growth), ("create_cosmo_nodes", nodes),
+            ("finite_cov", finite), ("gsl._remainder_array", remainder),
+            ("fftw_execute_dft_c2r_rows, fftw_execute_dft_r2c_rows", fft_rows),
             ("xi_pm_tomo, w_gammat_tomo, w_gg_tomo (LMAX 3000)", realspace),
             ("C_ss_tomo_limber, C_gs_tomo_limber, C_gg_tomo_limber, C_gg_tomo (15 multipoles)", fourier),
             ("dlnxi_dlnk_pm_tomo_nointerp, rf_C_ss_tomo_limber (LMAX 3000)", scale_cuts),

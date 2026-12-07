@@ -932,7 +932,9 @@ def _halo_moments_cov_numba(na, a, nk, k, nmass, tail_nodes, ntail, tail_nquad, 
             i11[row][index] = out[row, index]
     if npair > 0:
         pair_out = np.empty((5, na, npair))
-        _halo_moments_cov_pairs_nb(profile, weights, np.asarray(pairs, dtype=np.int64), pair_out)
+        if npair != nk*(nk+1)//2:
+            raise ValueError("the pair moments' kernel takes the upper triangle of the wavenumber pairs")
+        _halo_moments_cov_pairs_nb(profile, weights, pair_out)
         for role in range(5):
             for row in range(na):
                 moments[role][row][:npair] = pair_out[role, row]
@@ -993,8 +995,10 @@ def _halo_moments_cov_weights_nb(a, mass, hb, fp, model, variance_table, slope_t
 def _halo_moments_cov_profile_nb(k, mass, mass_min, concentration, tab, lim0, inv_spacing, n_nodes, rho_delta,
                                  profile):
     """Numba kernel of halo_moments_cov's stage 3: u(k|M) at every (a, k, M) and at the M_min completion halo (1 at
-    k = 0), through the twin of u_nfw_c; the chunks of the plain loop only partition the masses, so one pass over
-    them writes the same values. The (a, k) points are spread over the threads (accel.prange).
+    k = 0), by the operations of the twin of u_nfw_c (halo._u_nfw_c_nb); the chunks of the plain loop only
+    partition the masses, so one pass over them writes the same values. What does not depend on k is formed once:
+    the halo radius of each mass, and log(1+c) and the normalization of each (a, mass). The a rows are spread over
+    the threads (accel.prange).
 
     Parameters: k [na][nk]; mass [3][nmass]; mass_min; concentration [na][nmass+1]; tab, lim0, inv_spacing,
         n_nodes, the nfw_ table; rho_delta = Delta*rho_crit*Omega_m; profile [na][nk][nmass+1], written.
@@ -1003,16 +1007,27 @@ def _halo_moments_cov_profile_nb(k, mass, mass_min, concentration, tab, lim0, in
     na = k.shape[0]
     nk = k.shape[1]
     nmass = mass.shape[1]
-    for point in accel.prange(na*nk):
-        row = point // nk
-        index = point % nk
+    radius = np.empty(nmass+1)
+    for node in range(nmass+1):
+        m = mass[0, node] if node < nmass else mass_min
+        radius[node] = math.pow(3./(4.0*math.pi)*(m/rho_delta), 1./3.)
+    for row in accel.prange(na):
+        ln1c = np.empty(nmass+1)
+        norm = np.empty(nmass+1)
         for node in range(nmass+1):
-            m = mass[0, node] if node < nmass else mass_min
-            value = 1.0
-            if k[row, index] > 0.0:
-                value = halo._u_nfw_c_nb(tab, lim0, inv_spacing, n_nodes, rho_delta, concentration[row, node],
-                                         k[row, index], m)
-            profile[row, index, node] = value
+            c = concentration[row, node]
+            ln1c[node] = math.log1p(c)
+            norm[node] = ln1c[node] - c/(1.0 + c)
+        for index in range(nk):
+            wavenumber = k[row, index]
+            for node in range(nmass+1):
+                value = 1.0
+                if wavenumber > 0.0:
+                    c = concentration[row, node]
+                    x = wavenumber * radius[node] / c
+                    value = halo._nfw_um_nb(tab, lim0, inv_spacing, n_nodes, c, x, math.log(x),
+                                            ln1c[node])/norm[node]
+                profile[row, index, node] = value
 
 
 @accel.njit
@@ -1047,41 +1062,58 @@ def _halo_moments_cov_i11_nb(profile, weights, completion, tail_nodes, ntail, ta
 
 
 @accel.njit_parallel
-def _halo_moments_cov_pairs_nb(profile, weights, pairs, moments):
-    """Numba kernel of halo_moments_cov's stage 4b: the five pair moments of each (K, Q) pair (one SIMD lane of the
-    plain loop: the products u(K)u(Q), times u(Q), times u(K), squared, each a rounded product, then a fused
-    multiply-add per moment and mass node, in increasing mass). The (a, pair) points are spread over the threads
-    (accel.prange), each pair's sums computed serially by one thread.
+def _halo_moments_cov_pairs_nb(profile, weights, moments):
+    """Numba kernel of halo_moments_cov's stage 4b: the five pair moments of each (K, Q) pair of the upper triangle
+    (Q >= K, in halo_moments_cov's order: K by K, Q increasing). Each moment is one SIMD lane of the plain loop: the
+    products u(K)u(Q), times u(Q), times u(K), squared, each a rounded product, then a fused multiply-add per moment
+    and mass node, in increasing mass. For each a the profile is transposed once to (mass, k), and for one K the
+    chains of all Q >= K advance together, mass node by mass node, over contiguous memory. The a rows are spread
+    over the threads (accel.prange).
 
-    Parameters: profile [na][nk][nmass+1]; weights [5][na][nmass]; pairs [2][npair]; moments [5][na][npair],
-        written.
+    Parameters: profile [na][nk][nmass+1]; weights [5][na][nmass]; moments [5][na][nk(nk+1)/2], written.
     Returns: nothing.
     """
     na = profile.shape[0]
+    nk = profile.shape[1]
     nmass = weights.shape[2]
-    npair = pairs.shape[1]
-    for point in accel.prange(na*npair):
-        row = point // npair
-        pair = point % npair
-        uk = profile[row, pairs[0, pair]]
-        uq = profile[row, pairs[1, pair]]
-        s0 = 0.0
-        s1 = 0.0
-        s2 = 0.0
-        s3 = 0.0
-        s4 = 0.0
-        for node in range(nmass):
-            product = uk[node]*uq[node]
-            kqq = product*uq[node]
-            kkq = product*uk[node]
-            kkqq = product*product
-            s0 = accel.fma(product, weights[1, row, node], s0)
-            s1 = accel.fma(product, weights[2, row, node], s1)
-            s2 = accel.fma(kqq, weights[3, row, node], s2)
-            s3 = accel.fma(kkq, weights[3, row, node], s3)
-            s4 = accel.fma(kkqq, weights[4, row, node], s4)
-        moments[0, row, pair] = s0
-        moments[1, row, pair] = s1
-        moments[2, row, pair] = s2
-        moments[3, row, pair] = s3
-        moments[4, row, pair] = s4
+    for row in accel.prange(na):
+        turned = np.empty((nmass, nk))
+        for index in range(nk):
+            for node in range(nmass):
+                turned[node, index] = profile[row, index, node]
+        s0 = np.empty(nk)
+        s1 = np.empty(nk)
+        s2 = np.empty(nk)
+        s3 = np.empty(nk)
+        s4 = np.empty(nk)
+        offset = 0
+        for first in range(nk):
+            count = nk - first
+            for j in range(count):
+                s0[j] = 0.0
+                s1[j] = 0.0
+                s2[j] = 0.0
+                s3[j] = 0.0
+                s4[j] = 0.0
+            for node in range(nmass):
+                uk = turned[node, first]
+                w1 = weights[1, row, node]
+                w2 = weights[2, row, node]
+                w3 = weights[3, row, node]
+                w4 = weights[4, row, node]
+                line = turned[node, first:]
+                for j in range(count):
+                    uq = line[j]
+                    product = uk*uq
+                    s0[j] = accel.fma(product, w1, s0[j])
+                    s1[j] = accel.fma(product, w2, s1[j])
+                    s2[j] = accel.fma(product*uq, w3, s2[j])
+                    s3[j] = accel.fma(product*uk, w3, s3[j])
+                    s4[j] = accel.fma(product*product, w4, s4[j])
+            for j in range(count):
+                moments[0, row, offset+j] = s0[j]
+                moments[1, row, offset+j] = s1[j]
+                moments[2, row, offset+j] = s2[j]
+                moments[3, row, offset+j] = s3[j]
+                moments[4, row, offset+j] = s4[j]
+            offset += count
