@@ -1,9 +1,8 @@
 """The non-Limber engines' radial kernels and sums.
 
-From the translation's Numba kernels (the `legacy` branch's pycosmolike/legacy/cosmolike/, the module named above each),
-in their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The
-translation's modules in `_cosmolike/` import them from here; the `legacy` branch keeps its own copies beside their
-plain loops, the reference.
+The translation's Numba kernels (of the module in `pycosmolike/_translated/` named above each), in their
+operations: array-in, array-out functions with no state, the twins each kernel inlines included. The translation's
+modules import them from here.
 
 """
 
@@ -11,7 +10,7 @@ import math
 
 import numpy as np
 
-from pycosmolike.kernels import _accel as accel
+from pycosmolike.kernels import _accel
 from pycosmolike.kernels.background import (_a_chi_nb, _hoverh0_nb, _norm_growfac_all_nb,
                                             _piecewise_index_nb)
 from pycosmolike.kernels.splines import (_simd_array_sum_nb)
@@ -19,8 +18,8 @@ from pycosmolike.kernels.tracers import (_IA_A1_Z1_nb, _W_kappa_nb, _W_mag_nb, _
                                          _nz_lens_photoz_nb)
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit_inline
 def _nonlimber_lens_rows_nb(j, nlens, chi, a, z, fK, D, f, hoverh0_a, real_coverH0, zlo, zhi, rsd, fx, Omega_m,
                             nzl_args, gl_args, b_args):
     """The lens rows of C_gs_tomo_core's and C_cl_tomo_core's radial kernels at chi node j (density, RSD,
@@ -38,8 +37,8 @@ def _nonlimber_lens_rows_nb(j, nlens, chi, a, z, fK, D, f, hoverh0_a, real_cover
             fx[i, 2, j] = (WM/fK/(real_coverH0*real_coverH0))*D  # [Mpc^-2]
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _nonlimber_radial_rows_nb(nchi, nlens, nsrc, chi_min, dlnchi, real_coverH0, zlo, zhi, rsd, x, fx, Omega_m,
                               a_args, chi_args, g_args, nzl_args, gl_args, b_args, nzs_args, gt_args, ia_args,
                               with_sources):
@@ -78,8 +77,8 @@ def _nonlimber_radial_rows_nb(nchi, nlens, nsrc, chi_min, dlnchi, real_coverH0, 
     return True
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _C_gs_tomo_core_sum_nb(NSIZE, ks, ke, nchi, nlens, zl_of, zs_of, bmag_of, converged, Fy, PK, IY2, dlnk, CLnl,
                            CLlin, Cl):
     """Numba kernel of C_gs_tomo_core's loop over (pair, multipole) of the block: the FFTLog sum over q in increasing
@@ -114,8 +113,8 @@ def _C_gs_tomo_core_sum_nb(NSIZE, ks, ke, nchi, nlens, zl_of, zs_of, bmag_of, co
             Cl[nz, k] = ep2x*sum*dlnk*2./math.pi + CLnl[nz, k] - CLlin[nz, k]
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _C_gs_tomo_core_pk_nb(nlens, ks, ke, nchi, y0, real_coverH0, apivL, invgf2L, PK, IY2, plin_args):
     """Numba kernel of C_gs_tomo_core's loops over the block's multipoles that fill 1/y^2 and the pivot spectrum
     times k^3 (P_lin through its twin), in their operations.
@@ -167,8 +166,8 @@ def _C_gs_tomo_core_pk_nb(nlens, ks, ke, nchi, y0, real_coverH0, apivL, invgf2L,
                 PK[zl, k-ks, q] = (k3[q] * (math.exp(out_lnP) / c3))*g
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _C_cl_tomo_core_rows_nb(i, ks, kk, nchi, y, Fy, real_coverH0, bmag, apiv, invgf2piv, plin_args, vres, dlnk, CLnl,
                             CLlin, Cl):
     """Numba kernel of C_cl_tomo_core's two loops over the block's multipoles of lens bin i: the FFTLog integrand
@@ -221,7 +220,7 @@ def _C_cl_tomo_core_rows_nb(i, ks, kk, nchi, y, Fy, real_coverH0, bmag, apiv, in
                      + (1-dx)*dy * t01[q]
                      + dx*(1-dy) * t10[q]
                      + dx*dy * t11[q])
-        accel.exp_row(pl, bits)
+        _accel.exp_row(pl, bits)
         for q in range(nchi):
             ty = y[i, k, q]
             k1cH0 = ty*real_coverH0
@@ -234,8 +233,8 @@ def _C_cl_tomo_core_rows_nb(i, ks, kk, nchi, y, Fy, real_coverH0, bmag, apiv, in
         Cl[i, k] = tcl * dlnk * 2. / math.pi + CLnl[i, k] - CLlin[i, k]
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _cfftlog_ells_p2_list_nb(SIZE1, SIZE2, ks, kmax, Nx, done, act, Fy, idx):
     """Numba kernel that lists the rows (i, j, k) _cfftlog_ells_p2_rows transforms, in the plain loop's order: every
     row i not done, component j, and multipole k = ks..kmax-1 whose slot is active; an inactive slot's

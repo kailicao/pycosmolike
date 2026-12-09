@@ -1,10 +1,9 @@
 """The Limber integrals at the quadrature nodes: weights, P at the nodes, the sums, the RSD kernel, and the tables'
 fills.
 
-From the translation's Numba kernels (the `legacy` branch's pycosmolike/legacy/cosmolike/, the module named above each),
-in their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The
-translation's modules in `_cosmolike/` import them from here; the `legacy` branch keeps its own copies beside their
-plain loops, the reference.
+The translation's Numba kernels (of the module in `pycosmolike/_translated/` named above each), in their
+operations: array-in, array-out functions with no state, the twins each kernel inlines included. The translation's
+modules import them from here.
 
 """
 
@@ -12,7 +11,7 @@ import math
 
 import numpy as np
 
-from pycosmolike.kernels import _accel as accel
+from pycosmolike.kernels import _accel
 from pycosmolike.kernels.background import (_a_chi_nb, _bisect_index_nb, _p_zcell_nb,
                                             _piecewise_index_nb)
 from pycosmolike.kernels.splines import (_spline_coeffs_uniform_nb)
@@ -30,8 +29,8 @@ CN_DCHIDA = 5  # cosmo2D.py's CN_DCHIDA
 CN_WT = 1  # cosmo2D.py's CN_WT
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _limber_fill_interp_rows_nb(nrow, tab, out, lmin, lmax, ln_ell, a, inv_dx, n):
     """Numba kernel of limber_fill_interp for nrow tables on one grid (the fills of every pair of a probe): the cell
     and fraction of each multipole computed once, as _limber_fill_interp_nb computes them (its vector loop's lane
@@ -71,15 +70,15 @@ def _limber_fill_interp_rows_nb(nrow, tab, out, lmin, lmax, ln_ell, a, inv_dx, n
             ic = cell[u]
             v0 = tab[q, ic]
             v1 = tab[q, ic + 1]
-            out[q, lmin + u] = accel.fma(frac[u], v1 - v0, v0)
+            out[q, lmin + u] = _accel.fma(frac[u], v1 - v0, v0)
         for u in range(nvec, m):
             ic = cell[u]
             t = frac[u]
             out[q, lmin + u] = tab[q, ic] + t * (tab[q, ic + 1] - tab[q, ic])
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _limber_source_weights_nb(npts, a_, fK_, hoh0_, gf_, nsrc, WC, Omega_m, nz_args, gt_args, ia_args):
     """Numba kernel of the Limber functions' loop over one node set and the source bins (C_ss_tomo_limber_work;
     C_gs_tomo_limber_work per lens bin): WC[0..4][b][p] = W_kappa, W_source, IA_A1_Z1, IA_A2_Z1, IA_BTA_Z1, through
@@ -108,8 +107,8 @@ def _limber_source_weights_nb(npts, a_, fK_, hoh0_, gf_, nsrc, WC, Omega_m, nz_a
     return True
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _limber_p_nodes_nb(nbin, npts, cn, lx, nell, pivot, apiv, invgf2, args, out):
     """Numba kernel of the Limber functions' loops over the nodes that read P(k, a) at the node's Limber wavenumbers
     k = (l + 1/2)/f_K (C_gg_tomo_limber_work, C_gs_tomo_limber_work, C_ss_tomo_limber_work): out[zl][i][p] =
@@ -160,7 +159,7 @@ def _limber_p_nodes_nb(nbin, npts, cn, lx, nell, pivot, apiv, invgf2, args, out)
                          + (1-dx)*dy * t01[i]
                          + dx*(1-dy) * t10[i]
                          + dx*dy * t11[i])
-            accel.exp_row(ln, bits)
+            _accel.exp_row(ln, bits)
             if pivot:
                 gf = cn[zl, CN_GROWFAC, p]
                 f = gf*gf*invgf2[zl]
@@ -171,8 +170,8 @@ def _limber_p_nodes_nb(nbin, npts, cn, lx, nell, pivot, apiv, invgf2, args, out)
                     out[zl, i, p] = ln[i] / c3
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _limber_lens_weights_nb(nbin, npts, cn, WB, Omega_m, nz_args, gl_args, b_args):
     """Numba kernel of the Limber functions' loop over the lens nodes (C_gs_tomo_limber_work, C_gg_tomo_limber_work):
     WB[0..3][zl][p] = W_gal, W_mag, gb1, gbmag at each node, through their twins, in the plain loops' operations.
@@ -199,8 +198,8 @@ def _limber_lens_weights_nb(nbin, npts, cn, WB, Omega_m, nz_args, gl_args, b_arg
     return True
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _limber_coarse_to_dense_nb(nrow, ncoarse, nell, hc, inv_hc, qidx, qdel, tabc, cspl, table):
     """Numba kernel of C_ss_tomo_limber's and C_gs_tomo_limber's loops that read their coarse tables onto the dense
     grid: per row, the natural spline's coefficients (_spline_coeffs_uniform_nb, spline_coeffs_uniform's
@@ -223,7 +222,7 @@ def _limber_coarse_to_dense_nb(nrow, ncoarse, nell, hc, inv_hc, qidx, qdel, tabc
             table[nz, i] = tabc[nz, j] + qdel[i]*(b + qdel[i]*(cspl[nz, j] + qdel[i]*d))
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
 def int_for_C_ss_tomo_limber_tatt_BB_core(PK: float, WK1: float, WK2: float, WS1: float, WS2: float, C11: float,
                                           C12: float, C21: float, C22: float, bta1: float, bta2: float, tt: float,
                                           ta: float, mix: float) -> float:
@@ -258,10 +257,10 @@ def int_for_C_ss_tomo_limber_tatt_BB_core(PK: float, WK1: float, WK2: float, WS1
     return ans
 
 
-_int_for_C_ss_tomo_limber_tatt_BB_core_nb = accel.njit_inline(int_for_C_ss_tomo_limber_tatt_BB_core)
+_int_for_C_ss_tomo_limber_tatt_BB_core_nb = _accel.njit_inline(int_for_C_ss_tomo_limber_tatt_BB_core)
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
 def int_for_C_ss_tomo_limber_tatt_EE_core(PK: float, WK1: float, WK2: float, WS1: float, WS2: float, C11: float,
                                           C12: float, C21: float, C22: float, bta1: float, bta2: float, tt: float,
                                           ta_dE1: float, ta_dE2: float, ta: float, mixA: float, mixB: float,
@@ -306,14 +305,14 @@ def int_for_C_ss_tomo_limber_tatt_EE_core(PK: float, WK1: float, WK2: float, WS1
     return ans
 
 
-_int_for_C_ss_tomo_limber_tatt_EE_core_nb = accel.njit_inline(int_for_C_ss_tomo_limber_tatt_EE_core)
+_int_for_C_ss_tomo_limber_tatt_EE_core_nb = _accel.njit_inline(int_for_C_ss_tomo_limber_tatt_EE_core)
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-# The classes call it with NLA or no alignments only (TATT and halo-model alignments run the legacy engine:
-# TwoPoint._ss_work), so its TATT terms read zeros there; kept whole, as a copy of the legacy kernel, so that it
-# gives the legacy kernel's bits.
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+# The classes call it with NLA or no alignments only (TATT and halo-model alignments run the translation's engine:
+# TwoPoint._ss_work), so its TATT terms read zeros there; kept whole, as a copy of the translation's kernel, so that it
+# gives the translation's kernel's bits.
+@_accel.njit
 def _C_ss_tomo_limber_sum_nb(nell, NSIZE, z1_of, z2_of, npts, cn, lx, WC, KIA, table):
     """Numba kernel of C_ss_tomo_limber_work's main loop without halo-model IA: the Limber sums of EE and BB over the
     nodes, in increasing p, through the twins of the integrand cores, as the plain loop adds them. Each sum in two
@@ -354,7 +353,7 @@ def _C_ss_tomo_limber_sum_nb(nell, NSIZE, z1_of, z2_of, npts, cn, lx, WC, KIA, t
             table[1, k, i] = sBB
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
 def int_for_C_gs_tomo_limber_bias_oneloop_core(k: float, PK: float, g4: float, b2: float, bs2: float, b3: float,
                                                bk: float, d1d2: float, d1s2: float, d1p3: float) -> float:
     """The one-loop galaxy bias correction to the galaxy-matter spectrum at one quadrature node.
@@ -380,10 +379,10 @@ def int_for_C_gs_tomo_limber_bias_oneloop_core(k: float, PK: float, g4: float, b
     return 0.5*g4*(b2*d1d2 + bs2*d1s2 + b3*d1p3) + (bk * k * k * PK)
 
 
-_int_for_C_gs_tomo_limber_bias_oneloop_core_nb = accel.njit_inline(int_for_C_gs_tomo_limber_bias_oneloop_core)
+_int_for_C_gs_tomo_limber_bias_oneloop_core_nb = _accel.njit_inline(int_for_C_gs_tomo_limber_bias_oneloop_core)
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
 def int_for_C_gs_tomo_limber_tatt_core(PK: float, WK: float, WS: float, WGAL: float, WMAG: float, WRSD: float,
                                        C1: float, C2: float, BTA: float, ta_dE1: float, ta_dE2: float,
                                        mixA: float, mixB: float, b1: float, bmag: float, oneloop: float,
@@ -432,14 +431,14 @@ def int_for_C_gs_tomo_limber_tatt_core(PK: float, WK: float, WS: float, WGAL: fl
     return ft + st + tt
 
 
-_int_for_C_gs_tomo_limber_tatt_core_nb = accel.njit_inline(int_for_C_gs_tomo_limber_tatt_core)
+_int_for_C_gs_tomo_limber_tatt_core_nb = _accel.njit_inline(int_for_C_gs_tomo_limber_tatt_core)
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-# The classes call it with the linear bias and NLA only (TATT, b2, the HOD, and RSD run the legacy engine:
-# TwoPoint._gs_legacy), so its one-loop and TATT inputs read zeros there; kept whole, as a copy of the legacy kernel,
-# so that it gives the legacy kernel's bits.
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+# The classes call it with the linear bias and NLA only (TATT, b2, the HOD, and RSD run the translation's engine:
+# TwoPoint._gs_runs_translation), so its one-loop and TATT inputs read zeros there; kept whole, as a copy of the
+# translation's kernel, so that it gives the translation's kernel's bits.
+@_accel.njit
 def _C_gs_tomo_limber_sum_nb(npairs, nell, zl_of, zs_of, npts, cn, lx, ell_prefactor, ell_prefactor2, WB, WC, KIA,
                              table, table_lin, do_table, do_lin):
     """Numba kernel of C_gs_tomo_limber_work's main loop, its last branch (no HOD, no halo-model IA): the Limber
@@ -497,8 +496,8 @@ def _C_gs_tomo_limber_sum_nb(npairs, nell, zl_of, zs_of, npts, cn, lx, ell_prefa
                     table_lin[j, i] = sum
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _C_gg_tomo_limber_sum_nb(nbin, nell, npts, cn, ell_prefactor, WB, KG, table, table_lin, do_table, do_lin):
     """Numba kernel of C_gg_tomo_limber_work's main loop, its last branch (no HOD, no one-loop bias): the Limber
     sums over the nodes, in increasing p, as the plain loop adds them. Each sum in two passes: the nodes' terms into
@@ -529,8 +528,8 @@ def _C_gg_tomo_limber_sum_nb(nbin, nell, npts, cn, ell_prefactor, WB, KG, table,
                     table_lin[zl, i] = sum
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _C_gg_tomo_limber_rsd_nb(nbin, nell, npts, cn, lx, rsd, chi_a_min, WRSD, mask, nlens, a_args, nz_args,
                              chi_args, g_args):
     """Numba kernel of C_gg_tomo_limber_work's loop over (zl, i, p) without HOD and one-loop bias: the RSD kernel
@@ -722,8 +721,8 @@ def _C_gg_tomo_limber_rsd_nb(nbin, nell, npts, cn, lx, rsd, chi_a_min, WRSD, mas
     return True
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _create_cosmo_nodes_nb(amin, amax, n, x, w, chi_args, G_args, out):
     """Numba kernel of create_cosmo_nodes's loop over the nodes, in its operations (gsl_integration_glfixed_point's,
     chi_all's, growfac's, and hoverh0v2's, through their twins).
@@ -753,7 +752,7 @@ def _create_cosmo_nodes_nb(amin, amax, n, x, w, chi_args, G_args, out):
         out[CN_DCHIDA, p] = dchida
 
 
-@accel.njit
+@_accel.njit
 def _limber_fill_interp_nb(ntab, tab0, tab1, out0, out1, lmin, lmax, ln_ell, a, inv_dx, n):
     """Numba kernel of limber_fill_interp's two loops, in their operations and order: the vector loop lane by lane,
     as simde.py's intrinsics compute it (the max and min of the instructions, truncation to int32, one rounding in
@@ -775,11 +774,11 @@ def _limber_fill_interp_nb(ntab, tab0, tab1, out0, out1, lmin, lmax, ln_ell, a, 
             vic = int(vicdb)  # simde_mm256_cvttpd_epi32: whole numbers in [0, n - 2]
             v0 = tab0[vic]
             v1 = tab0[vic + 1]
-            out0[l + j] = accel.fma(vt, v1 - v0, v0)
+            out0[l + j] = _accel.fma(vt, v1 - v0, v0)
             if ntab == 2:
                 v0 = tab1[vic]
                 v1 = tab1[vic + 1]
-                out1[l + j] = accel.fma(vt, v1 - v0, v0)
+                out1[l + j] = _accel.fma(vt, v1 - v0, v0)
         l += 4
 
     while l < lmax:

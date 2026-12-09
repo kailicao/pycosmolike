@@ -1,9 +1,8 @@
 """The real-space operators and the Legendre sums.
 
-From the translation's Numba kernels (the `legacy` branch's pycosmolike/legacy/cosmolike/, the module named above each),
-in their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The
-translation's modules in `_cosmolike/` import them from here; the `legacy` branch keeps its own copies beside their
-plain loops, the reference.
+The translation's Numba kernels (of the module in `pycosmolike/_translated/` named above each), in their
+operations: array-in, array-out functions with no state, the twins each kernel inlines included. The translation's
+modules import them from here.
 
 """
 
@@ -11,13 +10,13 @@ import math
 
 import numpy as np
 
-from pycosmolike.kernels import _accel as accel
+from pycosmolike.kernels import _accel
 
 LEGENDRE_LBLOCK = 2048  # cosmo2D.py's LEGENDRE_LBLOCK
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _xi_pm_tomo_kernels_nb(Ntheta, lmin, LMAX, xmin, xmax, Pmin, Pmax, dPmin, dPmax, Glp, Glm):
     """Numba kernel of xi_pm_tomo's loop over (i, l) that builds the bin-averaged kernels Gl_+ and Gl_-, in the plain
     loop's expressions (integer factors as Python ints, then made doubles where the plain loop's are).
@@ -49,8 +48,8 @@ def _xi_pm_tomo_kernels_nb(Ntheta, lmin, LMAX, xmin, xmax, Pmin, Pmax, dPmin, dP
             )/(xmin[i]-xmax[i])
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _w_gg_tomo_kernel_nb(Ntheta, lmin, LMAX, xmin, xmax, Pmin, Pmax, Pl):
     """Numba kernel of w_gg_tomo's loop over (i, l) that builds the bin-averaged kernel of w, in the plain loop's
     expression.
@@ -66,8 +65,8 @@ def _w_gg_tomo_kernel_nb(Ntheta, lmin, LMAX, xmin, xmax, Pmin, Pmax, Pl):
                             - Pmin[i, l - 1] + Pmax[i, l - 1])
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _w_gammat_tomo_kernel_nb(Ntheta, lmin, LMAX, xmin, xmax, Pmin, Pmax, Pl):
     """Numba kernel of w_gammat_tomo's loop over (i, l) that builds the bin-averaged kernel of gamma_t, in the plain
     loop's expression.
@@ -84,8 +83,8 @@ def _w_gammat_tomo_kernel_nb(Ntheta, lmin, LMAX, xmin, xmax, Pmin, Pmax, Pl):
                            - 2./(2*l+1.)*(Pmin[i, l+1]-Pmax[i, l+1])))
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _legendre_sums_nb(NSIZE, ntheta, lmin, lmax, Pl, Cl, w_vec):
     """Numba kernel of legendre_sums: every sum w[nz][i] = sum over l of Pl[i][l] Cl[nz][l], each in increasing l, as
     the plain loop adds it (its groups of four by four only share the reads). The multipoles are taken in blocks of
@@ -118,8 +117,8 @@ def _legendre_sums_nb(NSIZE, ntheta, lmin, lmax, Pl, Cl, w_vec):
             w_vec[nz*ntheta + i] = acc[nz, i]
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py
+@_accel.njit
 def _legendre_sums_xipm_nb(NSIZE, ntheta, lmin, lmax, Glp, Glm, Cl_EE, Cl_BB, xip, xim):
     """Numba kernel of legendre_sums_xipm: EE + BB and EE - BB formed per l as the plain loop forms them, and every
     sum over l in increasing l, as the plain loop adds it (its groups of two pairs by four theta bins only share the
@@ -162,8 +161,8 @@ def _legendre_sums_xipm_nb(NSIZE, ntheta, lmin, lmax, Glp, Glm, Cl_EE, Cl_BB, xi
             xim[nz*ntheta + i] = accm[nz, i]
 
 
-# From pycosmolike/legacy/gsl.py
-@accel.njit
+# From pycosmolike/_translated/lib/gsl.py
+@_accel.njit
 def _legendre_Pl_deriv_array_nb(lmax, x, result_array, result_deriv_array):
     """Numba kernel of gsl_sf_legendre_Pl_deriv_array's recurrences, in their operations and order.
 

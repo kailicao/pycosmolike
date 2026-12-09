@@ -1,9 +1,8 @@
 """The tracers' windows, n(z), lensing efficiencies, alignment amplitudes, and bias.
 
-From the translation's Numba kernels (the `legacy` branch's pycosmolike/legacy/cosmolike/, the module named above each),
-in their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The
-translation's modules in `_cosmolike/` import them from here; the `legacy` branch keeps its own copies beside their
-plain loops, the reference.
+The translation's Numba kernels (of the module in `pycosmolike/_translated/` named above each), in their
+operations: array-in, array-out functions with no state, the twins each kernel inlines included. The translation's
+modules import them from here.
 
 """
 
@@ -11,7 +10,7 @@ import math
 
 import numpy as np
 
-from pycosmolike.kernels import _accel as accel
+from pycosmolike.kernels import _accel
 from pycosmolike.kernels.background import (_chi_all_nb, _f_growth_nb, _hoverh0_nb)
 from pycosmolike.kernels.splines import (_interpol1d_nb)
 
@@ -20,8 +19,8 @@ IA_REDSHIFT_EVOLUTION = 3  # IA.py's IA_REDSHIFT_EVOLUTION
 B1_PER_BIN = 0  # bias.py's B1_PER_BIN
 
 
-# From pycosmolike/legacy/cosmolike/IA.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/IA.py
+@_accel.njit_inline
 def _IA_A1_Z1_nb(a, growfac_a, n1, args):
     """Twin of IA_A1_Z1 for the Numba kernels (accel.py), in IA_A1_Z1Z2's operations for one bin; the models NO_IA,
     IA_REDSHIFT_BINNING, and IA_REDSHIFT_EVOLUTION (IA_args gives None for the others), a > 0 checked by the caller.
@@ -38,8 +37,8 @@ def _IA_A1_Z1_nb(a, growfac_a, n1, args):
     return A_Z1 * x
 
 
-# From pycosmolike/legacy/cosmolike/bias.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/bias.py
+@_accel.njit_inline
 def _gb1_nb(z, ni, args):
     """Twin of gb1 for the Numba kernels (accel.py), in its operations; the models B1_PER_BIN and B1_POWER_LAW
     (bias_args gives None for the others), the bin checked by the caller.
@@ -52,8 +51,8 @@ def _gb1_nb(z, ni, args):
     return gb[0, 0] * math.pow(1 + z, gb[0, 1])
 
 
-# From pycosmolike/legacy/cosmolike/redshift_spline.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/redshift_spline.py
+@_accel.njit_inline
 def _g_lens_nb(a, ni, args):
     """Twin of g_lens's evaluation (after its table is built) for the Numba kernels (accel.py), in its operations; the
     bin in range.
@@ -66,8 +65,8 @@ def _g_lens_nb(a, ni, args):
         _interpol1d_nb(table[ni], N_a, amin, amax, dac, a)
 
 
-# From pycosmolike/legacy/cosmolike/radial_weights.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/radial_weights.py
+@_accel.njit_inline
 def _W_mag_nb(a, fK, nz, Omega_m, g_args):
     """Twin of W_mag for the Numba kernels (accel.py), in its operations (g_lens through its twin); the range checks
     are the caller's (a in (0, 1), nz a lens bin).
@@ -78,8 +77,8 @@ def _W_mag_nb(a, fK, nz, Omega_m, g_args):
     return (1.5 * Omega_m * fK / a) * _g_lens_nb(a, nz, g_args)
 
 
-# From pycosmolike/legacy/cosmolike/redshift_spline.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/redshift_spline.py
+@_accel.njit_inline
 def _nz_lens_photoz_nb(zz, nj, args):
     """Twin of nz_lens_photoz's evaluation (its step 5, after the tables are built) for the Numba kernels
     (accel.py), in its operations; the midpoint path only (Ntable.photoz_histogram_akima 0), the bin in range.
@@ -106,8 +105,8 @@ def _nz_lens_photoz_nb(zz, nj, args):
     return res
 
 
-# From pycosmolike/legacy/cosmolike/redshift_spline.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/redshift_spline.py
+@_accel.njit_inline
 def _g_tomo_nb(ainput, ni, args):
     """Twin of g_tomo's evaluation (after its table is built) for the Numba kernels (accel.py), in its operations; the
     bin in range.
@@ -120,8 +119,8 @@ def _g_tomo_nb(ainput, ni, args):
         _interpol1d_nb(table[ni], N_a, amin, amax, dac, ainput)
 
 
-# From pycosmolike/legacy/cosmolike/radial_weights.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/radial_weights.py
+@_accel.njit_inline
 def _W_kappa_nb(a, fK, nz, Omega_m, g_args):
     """Twin of W_kappa for the Numba kernels (accel.py), in its operations (g_tomo through its twin); the range
     checks are the caller's (a in (0, 1), nz a source bin).
@@ -132,8 +131,8 @@ def _W_kappa_nb(a, fK, nz, Omega_m, g_args):
     return (1.5*Omega_m*fK/a) * _g_tomo_nb(a, nz, g_args)
 
 
-# From pycosmolike/legacy/cosmolike/redshift_spline.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/redshift_spline.py
+@_accel.njit_inline
 def _nz_source_photoz_nb(zz, nj, args):
     """Twin of nz_source_photoz's evaluation (after the tables are built) for the Numba kernels (accel.py), in its
     operations; the midpoint path only (Ntable.photoz_histogram_akima 0), the bin in range.
@@ -157,8 +156,8 @@ def _nz_source_photoz_nb(zz, nj, args):
     return fine[0, nj+1, index] + delx * (b + delx * (c_i + delx * d))
 
 
-# From pycosmolike/legacy/cosmolike/radial_weights.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/radial_weights.py
+@_accel.njit_inline
 def _W_source_nb(a, ni, hoverh0, nz_args):
     """Twin of W_source for the Numba kernels (accel.py), in its operations (nz_source_photoz through its twin); the
     range checks are the caller's.
@@ -170,8 +169,8 @@ def _W_source_nb(a, ni, hoverh0, nz_args):
     return _nz_source_photoz_nb(z, ni, nz_args) * hoverh0
 
 
-# From pycosmolike/legacy/cosmolike/IA.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/IA.py
+@_accel.njit_inline
 def _IA_A2_Z1_nb(a, growfac_a, n1, args):
     """Twin of IA_A2_Z1 for the Numba kernels (accel.py), in IA_A2_Z1Z2's operations for one bin; the models of
     _IA_A1_Z1_nb.
@@ -188,8 +187,8 @@ def _IA_A2_Z1_nb(a, growfac_a, n1, args):
     return A2_Z1 * x
 
 
-# From pycosmolike/legacy/cosmolike/IA.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/IA.py
+@_accel.njit_inline
 def _IA_BTA_Z1_nb(a, growfac_a, n1, args):
     """Twin of IA_BTA_Z1 for the Numba kernels (accel.py), in IA_BTA_Z1Z2's operations for one bin; the models of
     _IA_A1_Z1_nb.
@@ -205,8 +204,8 @@ def _IA_BTA_Z1_nb(a, growfac_a, n1, args):
     return BTA_Z1
 
 
-# From pycosmolike/legacy/cosmolike/redshift_spline.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/redshift_spline.py
+@_accel.njit
 def _g_tomo_table_nb(nbin, Na, x, amin, da, nz_args, chi_args, Pint, Qint, table):
     """Numba kernel of g_tomo's two loops (the integrands on the fine grid, then the running trapezoid sums read
     every x steps), with nz_source_photoz and chi through their twins, in the plain loops' operations.
@@ -274,8 +273,8 @@ def _g_tomo_table_nb(nbin, Na, x, amin, da, nz_args, chi_args, Pint, Qint, table
     return True
 
 
-# From pycosmolike/legacy/cosmolike/redshift_spline.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/redshift_spline.py
+@_accel.njit
 def _g_lens_table_nb(nbin, Na, x, amin, da, nz_args, chi_args, Pint, Qint, table):
     """Numba kernel of g_lens's two loops, with nz_lens_photoz and chi through their twins, in the plain loops'
     operations.
@@ -341,16 +340,16 @@ def _g_lens_table_nb(nbin, Na, x, amin, da, nz_args, chi_args, Pint, Qint, table
                 table[j, k] = P - chi_row[i] * Q
 
 
-# From pycosmolike/legacy/cosmolike/bias.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/bias.py
+@_accel.njit_inline
 def _gbmag_nb(z, ni, args):
     """Twin of gbmag for the Numba kernels (accel.py): bmag per bin. Parameters: as _gb1_nb's. Returns: bmag."""
     gb, model_b1 = args
     return gb[4, ni]
 
 
-# From pycosmolike/legacy/cosmolike/radial_weights.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/radial_weights.py
+@_accel.njit_inline
 def _W_gal_nb(a, ni, hoverh0, nz_args):
     """Twin of W_gal for the Numba kernels (accel.py), in its operations (nz_lens_photoz through its twin); the range
     checks are the caller's.
@@ -362,8 +361,8 @@ def _W_gal_nb(a, ni, hoverh0, nz_args):
     return _nz_lens_photoz_nb(z, ni, nz_args) * hoverh0
 
 
-# From pycosmolike/legacy/cosmolike/radial_weights.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/radial_weights.py
+@_accel.njit_inline
 def _W_RSD_combine_nb(l, n0, h0, f0, n1, h1, f1):
     """W_RSD's two terms from the values of _W_RSD_point_nb at its two points, in W_RSD's operations and order."""
     w = (1 + 8. * l) / ((2. * l + 1.) * (2. * l + 1.)) * n0 * h0 * f0
@@ -371,8 +370,8 @@ def _W_RSD_combine_nb(l, n0, h0, f0, n1, h1, f1):
     return w
 
 
-# From pycosmolike/legacy/cosmolike/radial_weights.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/radial_weights.py
+@_accel.njit_inline
 def _W_RSD_point_nb(a, ni, nz_args, chi_args, g_args):
     """One evaluation point of _W_RSD_nb (W_RSD's twin): n_i(z(a)), H(a)/H0, and f_rsd(a), each through its twin as
     _W_RSD_nb reads them; with _W_RSD_combine_nb, the same value as _W_RSD_nb. Parameters: a in (0, 1), ni; the

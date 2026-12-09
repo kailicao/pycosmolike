@@ -2,9 +2,8 @@
 projections, the real-space operators, the non-Limber pair sums, the FFTLog steps, the mask variance, and the matrices'
 assembly and checks.
 
-Moved from the translation's modules (`pycosmolike/_cosmolike/`, the module named above each; the `legacy` branch keeps
-them beside their plain loops), in their operations: array-in, array-out functions with no state. The translation's
-modules import them from here.
+The kernels of the translation's modules (`pycosmolike/_translated/`, the module named above each), in their
+operations: array-in, array-out functions with no state. The translation's modules import them from here.
 
 """
 
@@ -13,7 +12,7 @@ import math
 
 import numpy as np
 
-from pycosmolike.kernels import _accel as accel
+from pycosmolike.kernels import _accel
 from pycosmolike.kernels.background import (_chi_all_nb, _p_read_nb, _p_zcell_nb)
 from pycosmolike.kernels.tracers import (_gb1_nb, _gbmag_nb, _nz_lens_photoz_nb, _nz_source_photoz_nb)
 
@@ -23,8 +22,8 @@ _W_THETA = 3  # gaussian_cov.py's _W_THETA
 _XI_MINUS = 1  # gaussian_cov.py's _XI_MINUS
 
 
-# From pycosmolike/legacy/cosmolike/covariances/spectra_cov.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/covariances/spectra_cov.py
+@_accel.njit
 def _linear_power_logk_rows_cov_nb(lnPL, nk, nz, j, dy, log10k, total_shift, log10k_min, inv_dx, coverH0, power):
     """Numba kernel of linear_power_logk_rows_cov's z slice and row loops, in the plain loops' operations, each
     row in two passes (the interpolated ln P, then its exponential with the unit factor).
@@ -52,7 +51,7 @@ def _linear_power_logk_rows_cov_nb(lnPL, nk, nz, j, dy, log10k, total_shift, log
             dx = (lg - slice[2*i]) / (slice[2*i+2] - slice[2*i])
             power[row, m] = ((1.0-dx) * slice[2*i+1]
                              + dx * slice[2*i+3])
-        accel.exp_row(power[row], bits)  # a second pass over the row: ln P to P, in place
+        _accel.exp_row(power[row], bits)  # a second pass over the row: ln P to P, in place
         for m in range(ncol):
             power[row, m] = (power[row, m]
                              / (coverH0
@@ -60,7 +59,7 @@ def _linear_power_logk_rows_cov_nb(lnPL, nk, nz, j, dy, log10k, total_shift, log
                                 * coverH0))
 
 
-@accel.njit_parallel
+@_accel.njit_parallel
 def _tree_averages_logk_cov_nb(lnPL, nk, nz, j, dy, log10s, total_shift, log10k_min, inv_dx, coverH0, k0, k1, pk0,
                                pk1, corner, weight, pair_block, nchunk, average):
     """Parallel Numba kernel of tree_averages_logk_cov's loop over blocks of pair_block pairs: each block's power
@@ -77,7 +76,7 @@ def _tree_averages_logk_cov_nb(lnPL, nk, nz, j, dy, log10s, total_shift, log10k_
     npair = log10s.shape[0]
     nangle = log10s.shape[1]
     nblock = (npair + pair_block - 1) // pair_block
-    for chunk in accel.prange(nchunk):
+    for chunk in _accel.prange(nchunk):
         buffer = np.empty((pair_block, nangle))
         for block in range(chunk*nblock//nchunk, (chunk+1)*nblock//nchunk):
             start = block * pair_block
@@ -89,7 +88,7 @@ def _tree_averages_logk_cov_nb(lnPL, nk, nz, j, dy, log10s, total_shift, log10k_
                                                    pk1[start:stop], corner, weight, ps, average[:, start:stop])
 
 
-@accel.njit_parallel
+@_accel.njit_parallel
 def _limber_spectra_cov_sum_nb(window, measure, pairs, nchunk, out):
     """Numba kernel of limber_spectra_cov's radial sums: out[p][index] = the sum over nodes, in order, of
     fma(window[index][A_p][node]*window[index][B_p][node], measure[node][index], total), the arithmetic of one lane
@@ -97,7 +96,7 @@ def _limber_spectra_cov_sum_nb(window, measure, pairs, nchunk, out):
 
     At each multipole four pairs' sums advance together along the nodes (each still its own chain, in node order,
     its total in a local variable), so that the independent chains overlap in the processor's pipelines; the
-    multipoles are split into nchunk contiguous chunks spread over the threads (accel.prange), each chunk with its
+    multipoles are split into nchunk contiguous chunks spread over the threads (_accel.prange), each chunk with its
     own row for the measure of one multipole.
 
     Parameters: window [nell][nfield][nnode]; measure [nnode][nell] (dchi P/f_K^2); pairs [2][npair] (int);
@@ -107,7 +106,7 @@ def _limber_spectra_cov_sum_nb(window, measure, pairs, nchunk, out):
     nell = window.shape[0]
     nnode = window.shape[2]
     npair = pairs.shape[1]
-    for chunk in accel.prange(nchunk):
+    for chunk in _accel.prange(nchunk):
         weights = np.empty(nnode)
         for index in range(chunk*nell//nchunk, (chunk+1)*nell//nchunk):
             for node in range(nnode):
@@ -129,10 +128,10 @@ def _limber_spectra_cov_sum_nb(window, measure, pairs, nchunk, out):
                 total3 = 0.0
                 for node in range(nnode):
                     weight = weights[node]
-                    total0 = accel.fma(left0[node]*right0[node], weight, total0)
-                    total1 = accel.fma(left1[node]*right1[node], weight, total1)
-                    total2 = accel.fma(left2[node]*right2[node], weight, total2)
-                    total3 = accel.fma(left3[node]*right3[node], weight, total3)
+                    total0 = _accel.fma(left0[node]*right0[node], weight, total0)
+                    total1 = _accel.fma(left1[node]*right1[node], weight, total1)
+                    total2 = _accel.fma(left2[node]*right2[node], weight, total2)
+                    total3 = _accel.fma(left3[node]*right3[node], weight, total3)
                 out[pair, index] = total0
                 out[pair+1, index] = total1
                 out[pair+2, index] = total2
@@ -143,17 +142,17 @@ def _limber_spectra_cov_sum_nb(window, measure, pairs, nchunk, out):
                 right0 = rows[pairs[1, pair]]
                 total0 = 0.0
                 for node in range(nnode):
-                    total0 = accel.fma(left0[node]*right0[node], weights[node], total0)
+                    total0 = _accel.fma(left0[node]*right0[node], weights[node], total0)
                 out[pair, index] = total0
                 pair += 1
 
 
-@accel.njit_parallel
+@_accel.njit_parallel
 def _limber_spectra_cov_power_nb(nell, ell_half, geometry, anchored, growth, power_args, nchunk, power):
     """Parallel Numba kernel of limber_spectra_cov's loop over the distance nodes without RSD, the power half: at
     each node the Limber wavenumbers k = (ell+1/2)/f_K, the power there (p_lin_at_a or p_nonlin_at_a through
     their twins, the z cell once per node), and the radial measure dchi P/f_K^2, in the plain loop's operations;
-    the nodes are split into nchunk contiguous chunks spread over the threads (accel.prange), each node writing
+    the nodes are split into nchunk contiguous chunks spread over the threads (_accel.prange), each node writing
     only its own rows.
 
     Parameters: nell; ell_half [nell], ell+1/2; geometry [4][nnode] (a, chi, f_K, dchi); anchored: true for
@@ -163,7 +162,7 @@ def _limber_spectra_cov_power_nb(nell, ell_half, geometry, anchored, growth, pow
     Returns: nothing.
     """
     nnode = geometry.shape[1]
-    for chunk in accel.prange(nchunk):
+    for chunk in _accel.prange(nchunk):
         for node in range(chunk*nnode//nchunk, (chunk+1)*nnode//nchunk):
             a = geometry[0, node]
             fk = geometry[2, node]
@@ -176,20 +175,20 @@ def _limber_spectra_cov_power_nb(nell, ell_half, geometry, anchored, growth, pow
                 power[0, node, index] = geometry[3, node]*pk/(fk*fk)
 
 
-@accel.njit_parallel
+@_accel.njit_parallel
 def _limber_spectra_cov_windows_nb(ell, base, nlens, nchunk, window):
     """Numba kernel of limber_spectra_cov's window loop without RSD, for all nodes: each field's complete window at
     each multipole, density plus magnification for lens fields, the spin factor times (lensing + NLA) for source
     fields, each value by the plain loop's operations, filled in the array's order (multipole, field, node).
 
     Parameters: ell [nell]; base [3][nfield][nnode], the snapshot's windows; nlens; nchunk, the contiguous chunks
-        of multipoles spread over the threads (accel.prange); window [nell][nfield][nnode], written.
+        of multipoles spread over the threads (_accel.prange); window [nell][nfield][nnode], written.
     Returns: nothing.
     """
     nell = ell.shape[0]
     nfield = base.shape[1]
     nnode = window.shape[2]
-    for chunk in accel.prange(nchunk):
+    for chunk in _accel.prange(nchunk):
         for index in range(chunk*nell//nchunk, (chunk+1)*nell//nchunk):
             l = ell[index]
             ell_shift = l+0.5
@@ -208,7 +207,7 @@ def _limber_spectra_cov_windows_nb(ell, base, nlens, nchunk, window):
                                                          + base[2, field, node]))
 
 
-@accel.njit
+@_accel.njit
 def _fill_radial_cov_nb(nnode, nlens, amin, inv_da, lensing_front, chi_args, lens_args, source_args, bias_args,
                         efficiency, geometry, window):
     """Numba kernel of fill_radial_cov's loop over the samples, for a flat cosmology (f_K = chi) and without the
@@ -252,7 +251,7 @@ def _fill_radial_cov_nb(nnode, nlens, amin, inv_da, lensing_front, chi_args, len
     return -1
 
 
-@accel.njit
+@_accel.njit
 def _lensing_efficiency_cov_density_nb(amin, da, nlens, chi_args, lens_args, source_args, distance, density):
     """Numba kernel of lensing_efficiency_cov's grid and n(z) loops: chi(a) on the uniform-a grid (0 at a = 1) and
     n(z)/a^2 of every field, with chi, nz_lens_photoz, and nz_source_photoz through their twins, in the plain loops'
@@ -278,7 +277,7 @@ def _lensing_efficiency_cov_density_nb(amin, da, nlens, chi_args, lens_args, sou
                 density[field, node] = _nz_source_photoz_nb(z, field-nlens, source_args)/(a*a)
 
 
-@accel.njit
+@_accel.njit
 def _lensing_efficiency_cov_nb(distance, density, da, efficiency):
     """Numba kernel of lensing_efficiency_cov's cumulative trapezoid sums, one SIMD lane per integral (lane 0 the
     density, lane 1 the density over the distance, 0 at the last node), in the plain loop's operations and order.
@@ -302,15 +301,15 @@ def _lensing_efficiency_cov_nb(distance, density, da, efficiency):
                 inverse_distance = 1.0/distance[node]
             current1 = density[field, node]*inverse_distance
             if node > 0:
-                integral0 = accel.fma(half, previous0 + current0, integral0)
-                integral1 = accel.fma(half, previous1 + current1, integral1)
+                integral0 = _accel.fma(half, previous0 + current0, integral0)
+                integral1 = _accel.fma(half, previous1 + current1, integral1)
             efficiency[field, node] = integral0-distance[node]*integral1
             previous0 = current0
             previous1 = current1
 
 
-# From pycosmolike/legacy/cosmolike/covariances/perturbation_cov.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/covariances/perturbation_cov.py
+@_accel.njit
 def _paired_f3_cov_nb(paired, other):
     """Numba twin of paired_f3_cov, for the kernel of tree_averages_cov: the same branches and operations."""
     ratio = other/paired
@@ -320,7 +319,7 @@ def _paired_f3_cov_nb(paired, other):
     return -(21.0*ratio2-12.0+7.0/ratio2)/252.0
 
 
-@accel.njit
+@_accel.njit
 def _tree_averages_cov_nb(k0, k1, pk0, pk1, corner, weight, ps, average):
     """Numba kernel of tree_averages_cov's loop: for each pair, the arithmetic of one SIMD lane of the plain loop
     (the angle-independent pieces of G, the angular sums of P_s, P_s G and P_s G^2 with the same fused
@@ -367,15 +366,15 @@ def _tree_averages_cov_nb(k0, k1, pk0, pk1, corner, weight, ps, average):
             for node in range(nangle):
                 c = corner[node]
                 mu = corner[node]-1.0
-                s2 = accel.fma(twokq, c, diff2)
-                proj_q = accel.fma(K, c, diff)
+                s2 = _accel.fma(twokq, c, diff2)
+                proj_q = _accel.fma(K, c, diff)
                 qc = Q*c
                 proj_k = qc-diff
                 term_q = PQ*(proj_q*proj_q)
                 term_k = PK*(proj_k*proj_k)
                 projection_sum = term_q+term_k
-                numerator = accel.fma(2.0/7.0, projection_sum, -correction)
-                regular = accel.fma(-mu, slope, base)
+                numerator = _accel.fma(2.0/7.0, projection_sum, -correction)
+                regular = _accel.fma(-mu, slope, base)
                 fraction = numerator/s2
                 g_row[node] = regular+fraction
                 w_row[node] = weight[node]*row[node]
@@ -401,17 +400,17 @@ def _tree_averages_cov_nb(k0, k1, pk0, pk1, corner, weight, ps, average):
             weighted_p3 = w_rows[3, node]
             g3 = g_rows[3, node]
             sum_p0 = sum_p0+weighted_p0
-            sum_b0 = accel.fma(weighted_p0, g0, sum_b0)
-            sum_t0 = accel.fma(weighted_p0, g0*g0, sum_t0)
+            sum_b0 = _accel.fma(weighted_p0, g0, sum_b0)
+            sum_t0 = _accel.fma(weighted_p0, g0*g0, sum_t0)
             sum_p1 = sum_p1+weighted_p1
-            sum_b1 = accel.fma(weighted_p1, g1, sum_b1)
-            sum_t1 = accel.fma(weighted_p1, g1*g1, sum_t1)
+            sum_b1 = _accel.fma(weighted_p1, g1, sum_b1)
+            sum_t1 = _accel.fma(weighted_p1, g1*g1, sum_t1)
             sum_p2 = sum_p2+weighted_p2
-            sum_b2 = accel.fma(weighted_p2, g2, sum_b2)
-            sum_t2 = accel.fma(weighted_p2, g2*g2, sum_t2)
+            sum_b2 = _accel.fma(weighted_p2, g2, sum_b2)
+            sum_t2 = _accel.fma(weighted_p2, g2*g2, sum_t2)
             sum_p3 = sum_p3+weighted_p3
-            sum_b3 = accel.fma(weighted_p3, g3, sum_b3)
-            sum_t3 = accel.fma(weighted_p3, g3*g3, sum_t3)
+            sum_b3 = _accel.fma(weighted_p3, g3, sum_b3)
+            sum_t3 = _accel.fma(weighted_p3, g3*g3, sum_t3)
         pair = first_pair
         if pair < npair:
             p = pk0[pair]
@@ -454,8 +453,8 @@ def _tree_averages_cov_nb(k0, k1, pk0, pk1, corner, weight, ps, average):
                                 + 8.0*sum_t3)
 
 
-# From pycosmolike/legacy/cosmolike/covariances/gaussian_cov.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/covariances/gaussian_cov.py
+@_accel.njit
 def _gaussian_wick_cov_nb(ell_min, nell, fsky, cl_ac, cl_bd, cl_ad, cl_bc, noise_ac, noise_bd, noise_ad, noise_bc,
                           pure_noise, gaussian):
     """Numba kernel of gaussian_wick_cov's loop over multipoles, in its operations and order.
@@ -472,7 +471,7 @@ def _gaussian_wick_cov_nb(ell_min, nell, fsky, cl_ac, cl_bd, cl_ad, cl_bc, noise
         gaussian[node] = (signal + mixed_ac_bd + mixed_ad_bc + pure_noise)/mode_count
 
 
-@accel.njit_inline
+@_accel.njit_inline
 def _gaussian_project_cov_transposed_nb(left_t, right_t, gaussian, nell, total, out):
     """The sums of _gaussian_project_cov_work_nb from operators already transposed ([nell][nright4], the columns
     padded with zeros to a multiple of 4), for a caller that projects many blocks from the same operators: every
@@ -495,13 +494,13 @@ def _gaussian_project_cov_transposed_nb(left_t, right_t, gaussian, nell, total, 
         for left in range(nleft):
             w = left_t[node, left]*g
             for right in range(nright4):
-                total[left, right] = accel.fma(w, right_t[node, right], total[left, right])
+                total[left, right] = _accel.fma(w, right_t[node, right], total[left, right])
     for left in range(nleft):
         for right in range(nright):
             out[left, right] = total[left, right]
 
 
-@accel.njit
+@_accel.njit
 def _gaussian_project_cov_nb(kernel_left, kernel_right, gaussian, nell, out):
     """Numba kernel of gaussian_project_cov: out[i][j] = the sum over nodes, in increasing ell, of
     fma(kernel_left[i][node]*gaussian[node], kernel_right[j][node], total), the arithmetic of one SIMD lane of
@@ -518,7 +517,7 @@ def _gaussian_project_cov_nb(kernel_left, kernel_right, gaussian, nell, out):
                                   np.empty((_PROJECT_CHUNK, nright4)), np.empty((nleft, nright4)), out)
 
 
-@accel.njit_inline
+@_accel.njit_inline
 def _gaussian_project_cov_work_nb(kernel_left, kernel_right, gaussian, nell, weighted, right_t, total, out):
     """The loops of _gaussian_project_cov_nb, on work arrays passed in (for a caller that runs it many times).
 
@@ -556,13 +555,13 @@ def _gaussian_project_cov_work_nb(kernel_left, kernel_right, gaussian, nell, wei
             for left in range(nleft):
                 w = weighted[node, left]
                 for right in range(nright4):
-                    total[left, right] = accel.fma(w, right_t[node, right], total[left, right])
+                    total[left, right] = _accel.fma(w, right_t[node, right], total[left, right])
     for left in range(nleft):
         for right in range(nright):
             out[left, right] = total[left, right]
 
 
-@accel.njit_inline
+@_accel.njit_inline
 def _gaussian_noise_pair_cov_nb(probe_left, probe_right, a, b, c, d, noise_a, noise_b, pair_area_sr2):
     """Twin of gaussian_noise_pair_cov after its checks (the caller makes them), in its operations.
 
@@ -583,8 +582,8 @@ def _gaussian_noise_pair_cov_nb(probe_left, probe_right, a, b, c, d, noise_a, no
     return 2.0*(direct + exchanged)*pair_variance
 
 
-# From pycosmolike/legacy/cosmolike/covariances/assembly_cov.py
-@accel.njit_parallel
+# From pycosmolike/_translated/cosmolike/covariances/assembly_cov.py
+@_accel.njit_parallel
 def _connected_matrix_cov_nb(tasks, counts, groups, windows, projected, measure, nobs, nbin, largest, nchunk,
                              output):
     """Parallel Numba kernel of connected_matrix_cov's loop over the tasks (probe pair and bin pair), with
@@ -600,7 +599,7 @@ def _connected_matrix_cov_nb(tasks, counts, groups, windows, projected, measure,
     """
     ntask = tasks.shape[0]//4
     nnode = measure.shape[0]
-    for chunk in accel.prange(nchunk):
+    for chunk in _accel.prange(nchunk):
         weight = np.empty(nnode)
         block = np.empty((largest, largest))
         weighted = np.empty((_PROJECT_CHUNK, largest))
@@ -632,7 +631,7 @@ def _connected_matrix_cov_nb(tasks, counts, groups, windows, projected, measure,
                     output[col, row] = block[a, b]
 
 
-@accel.njit_parallel
+@_accel.njit_parallel
 def _gaussian_matrix_cov_nb(tasks, rows, spectra, b_spectra, has_b, noise, kernels, ell_min, nell, nbin, nfield,
                             fsky, pair_area, realspace, nchunk, output):
     """Parallel Numba kernel of gaussian_matrix_cov's loop over the tasks (observable pairs r <= s), with
@@ -657,7 +656,7 @@ def _gaussian_matrix_cov_nb(tasks, rows, spectra, b_spectra, has_b, noise, kerne
         for bin in range(nbin):
             for node in range(nell):
                 transposed[probe, node, bin] = kernels[probe*nbin+bin, node]
-    for chunk in accel.prange(nchunk):
+    for chunk in _accel.prange(nchunk):
         harmonics = np.empty((2, nell))
         block = np.empty((nbin, nbin))
         totals = np.empty((nbin, nbin4))
@@ -708,8 +707,8 @@ def _gaussian_matrix_cov_nb(tasks, rows, spectra, b_spectra, has_b, noise, kerne
                     output[j, i] = block[left, right]
 
 
-# From pycosmolike/legacy/cosmolike/covariances/operators_cov.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/covariances/operators_cov.py
+@_accel.njit
 def _realspace_operator_cov_coefficients_nb(alpha, beta, is_gamma_t, first_ell, ndegree, coefficient):
     """Numba kernel of realspace_operator_cov's coefficients for one probe: A_n, B_n, C_n of the Jacobi recurrence
     (DLMF 18.9.2) and the normalization at ell = n + first_ell, in the plain loop's operations and order.
@@ -740,7 +739,7 @@ def _realspace_operator_cov_coefficients_nb(alpha, beta, is_gamma_t, first_ell, 
         coefficient[3, degree] = normalization
 
 
-@accel.njit
+@_accel.njit
 def _realspace_operator_cov_nb(coefficient, cosine, weight, previous, current, nnode, first_ell, ndegree, output):
     """Numba kernel of realspace_operator_cov's Jacobi recurrence for one probe and bin: at each degree, the
     weighted sum of the current polynomial over the angular nodes, accumulated in two lanes (even and odd nodes,
@@ -760,19 +759,19 @@ def _realspace_operator_cov_nb(coefficient, cosine, weight, previous, current, n
         sum0 = 0.0
         sum1 = 0.0
         for node in range(0, nnode, 2):
-            sum0 = accel.fma(weight[node], current[node], sum0)
-            sum1 = accel.fma(weight[node+1], current[node+1], sum1)
+            sum0 = _accel.fma(weight[node], current[node], sum0)
+            sum1 = _accel.fma(weight[node+1], current[node+1], sum1)
         for q in range(nnode):
-            linear = accel.fma(a, cosine[q], b)
+            linear = _accel.fma(a, cosine[q], b)
             backward = c*previous[q]
-            following = accel.fma(linear, current[q], -backward)
+            following = _accel.fma(linear, current[q], -backward)
             previous[q] = current[q]
             current[q] = following
         output[degree+first_ell] = (sum0+sum1)*coefficient[3, degree]
 
 
-# From pycosmolike/legacy/cosmolike/covariances/nonlimber_cov.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/covariances/nonlimber_cov.py
+@_accel.njit
 def _nonlimber_pairs_cov_transfer_nb(k, power, nk, dlnchi, ell, transfer, nlens, nfield, nrsd):
     """Numba kernel of nonlimber_pairs_cov's loops at one multipole: the power times the radial measure, then each
     field's total transfer (density, plus the spin-weighted lensing or magnification term, minus the RSD term), in
@@ -805,7 +804,7 @@ def _nonlimber_pairs_cov_transfer_nb(k, power, nk, dlnchi, ell, transfer, nlens,
                 transfer[field, node] = density+factor*transfer[nlens+field, node]
 
 
-@accel.njit
+@_accel.njit
 def _nonlimber_pairs_cov_sum_nb(transfer, weight, pairs, count, first, exact):
     """Numba kernel of nonlimber_pairs_cov's k sums for one block of multipoles: for each multipole and field pair,
     the sum over nodes, in order, of fma(weight[index][node], F_A*F_B, total), the arithmetic of one lane of the
@@ -824,12 +823,12 @@ def _nonlimber_pairs_cov_sum_nb(transfer, weight, pairs, count, first, exact):
             right = transfer[index, pairs[1, pair]]
             total = 0.0
             for node in range(nk):
-                total = accel.fma(weight[index, node], left[node]*right[node], total)
+                total = _accel.fma(weight[index, node], left[node]*right[node], total)
             exact[pair][first+index-2] = total
 
 
-# From pycosmolike/legacy/cosmolike/covariances/fftlog_cov.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/covariances/fftlog_cov.py
+@_accel.njit
 def _fftlog_execute_cov_mellin_nb(first, nell, nfreq, period, parity, seeds, kernel):
     """Numba kernel of fftlog_execute_cov's table of Mellin kernels for one parity: at each frequency, the seed
     stored for the first multipole of the parity and stepped up by two with M_(l+2)(s) = (l+s)/(l+3-s) M_l(s), in
@@ -860,7 +859,7 @@ def _fftlog_execute_cov_mellin_nb(first, nell, nfreq, period, parity, seeds, ker
             mellin *= quotient
 
 
-@accel.njit
+@_accel.njit
 def _fftlog_execute_cov_waves_nb(first, nell, nk, extra, dlnchi, chi_max, wave):
     """Numba kernel of fftlog_execute_cov's k grids, in the plain loop's operations.
 
@@ -873,7 +872,7 @@ def _fftlog_execute_cov_waves_nb(first, nell, nk, extra, dlnchi, chi_max, wave):
             wave[index, node] = k0*math.exp((node-extra)*dlnchi)
 
 
-@accel.njit
+@_accel.njit
 def _fftlog_execute_cov_factors_nb(kernel, nfreq, ell, period, phase_step, shared):
     """Numba kernel of what fftlog_execute_cov's coefficient loop computes alike for every field at one multipole:
     at each frequency the Mellin kernel as the density fields use it (shared[0]), divided by (l+s-2)(l+3-s) for
@@ -899,7 +898,7 @@ def _fftlog_execute_cov_factors_nb(kernel, nfreq, ell, period, phase_step, share
         phase *= rotation
 
 
-@accel.njit
+@_accel.njit
 def _fftlog_execute_cov_coeffs_nb(forward, value, phase, scratch, nfreq):
     """Numba kernel of fftlog_execute_cov's coefficient loop for one field and multipole, from the factors of
     _fftlog_execute_cov_factors_nb: the field's forward transform times its form of the kernel, times the phase,
@@ -913,7 +912,7 @@ def _fftlog_execute_cov_coeffs_nb(forward, value, phase, scratch, nfreq):
         scratch[node] = (forward[node]*value[node]*phase[node]).conjugate()
 
 
-@accel.njit
+@_accel.njit
 def _fftlog_execute_cov_scale_nb(input, wave, output, nk, nfft):
     """Numba kernel of fftlog_execute_cov's normalization: output[q] = input[q]/(nfft*wave[q]), each lane of the
     two-lane loop and the odd tail rounded as the plain loop rounds them.
@@ -925,8 +924,8 @@ def _fftlog_execute_cov_scale_nb(input, wave, output, nk, nfft):
         output[node] = input[node]/(nfft*wave[node])
 
 
-# From pycosmolike/legacy/cosmolike/covariances/ssc_cov.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/covariances/ssc_cov.py
+@_accel.njit
 def _ssc_mask_variance_cov_nb(mask_cl, distance, power, inv_area2, sigma2):
     """Numba kernel of ssc_mask_variance_cov's loop: one SIMD lane of the plain loop per radial node (the weight
     (2L+1) C_L/area^2, one fused multiply-add per multipole in increasing L, then the division by f_K^2).
@@ -940,12 +939,12 @@ def _ssc_mask_variance_cov_nb(mask_cl, distance, power, inv_area2, sigma2):
         total = 0.0
         for ell in range(nmask):
             weight = (2.0*ell+1.0)*mask_cl[ell]*inv_area2
-            total = accel.fma(power[node, ell], weight, total)
+            total = _accel.fma(power[node, ell], weight, total)
         sigma2[node] = total/(distance[node]*distance[node])
 
 
-# From pycosmolike/legacy/cosmolike/covariances/production_interface_cov.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/covariances/production_interface_cov.py
+@_accel.njit
 def _spectra_matrix_cov_nb(triangular, nfield, spectra):
     """Numba kernel of covariance_limber_spectra's copy of the pairs' spectra into the [ell][field][field] layout:
     spectra[node][first][second] = spectra[node][second][first] = triangular[pair][node], the pairs in the upper
@@ -965,8 +964,8 @@ def _spectra_matrix_cov_nb(triangular, nfield, spectra):
                 pair += 1
 
 
-# From pycosmolike/legacy/cosmolike/covariances/components_interface_cov.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/covariances/components_interface_cov.py
+@_accel.njit
 def _finite_cov_nb(data):
     """Numba kernel of finite_cov's scan: True when every element of the flat array is finite.
 
@@ -978,7 +977,7 @@ def _finite_cov_nb(data):
     return True
 
 
-@accel.njit_parallel
+@_accel.njit_parallel
 def _finite_cov_chunks_nb(data, nchunk):
     """Parallel Numba kernel of finite_cov's scan for a large array: nchunk contiguous chunks spread over the
     threads (accel.threads), each counting its elements that are not finite (an integer count, with no exit inside
@@ -988,7 +987,7 @@ def _finite_cov_chunks_nb(data, nchunk):
     """
     n = data.shape[0]
     bad = np.zeros(nchunk, dtype=np.int64)
-    for chunk in accel.prange(nchunk):
+    for chunk in _accel.prange(nchunk):
         count = 0
         for index in range(chunk*n//nchunk, (chunk+1)*n//nchunk):
             if not math.isfinite(data[index]):

@@ -2,13 +2,13 @@
 
 Numba is used because a kernel compiled by it keeps the C's operations in their order and IEEE rounding (no
 fastmath) and gives a correctly rounded fused multiply-add, so that a kernel agrees with the translation's plain loop
-(the `legacy` branch's) to the last bit while running at compiled speed; `fma` rounds once, as `math.fma` and the
+to the last bit while running at compiled speed; `fma` rounds once, as `math.fma` and the
 hardware instruction do. Numba is required. The number of threads of the parallel kernels is set in
-`pycosmolike/numerics/accel.py` (`set_threads`, PYCOSMOLIKE_THREADS).
+`pycosmolike/support/accel.py` (`set_threads`, PYCOSMOLIKE_THREADS).
 
 The complex log, exp, and sin and NumPy's complex division (`clog`, `cexp`, `csin`, `cdiv_np`) are imported from
-that module, the one import of `numerics/` in `kernels/`: They follow CPython's and NumPy's code, whose
-licenses pycosmolike's LICENSE names for that file, so a second copy here is left to a decision on the LICENSE.
+`kernels/_complex.py`, so that the kernels reach them here with the decorators: They follow CPython's and NumPy's
+code, whose licenses pycosmolike's LICENSE names for that file, so they are kept in a file of their own.
 
 """
 import math
@@ -19,7 +19,7 @@ import numpy as np
 from numba.core import cgutils
 from numba.extending import intrinsic
 
-from pycosmolike.numerics.accel import cdiv_np, cexp, clog, csin  # (see the docstring)
+from pycosmolike.kernels._complex import cdiv_np, cexp, clog, csin  # (see the docstring)
 
 __all__ = ["cdiv_np", "cexp", "clog", "csin", "exp_row", "fma", "njit", "njit_inline", "njit_parallel", "prange"]
 

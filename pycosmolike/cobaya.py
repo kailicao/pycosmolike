@@ -9,11 +9,19 @@ Notes
 -----
 Cobaya is an optional dependency (it is not in pycosmolike's tested environment); the module imports it when it is
 loaded. The likelihood takes its configuration from a YAML file of pycosmolike (`configs/roman_real.yaml` is the
-model) or from today's `.dataset` file, and the cosmology's tables from one of two sources:
+model) or from a `.dataset` file, and the cosmology's tables from one of two sources:
 
 - "camb" (the default): Cobaya's theory code, through the requirements and the grids of cocoa_roman_real's
   likelihood at accuracy boost 1 (`_cosmolike_prototype_base.py`: `initialize`, `get_requirements`,
-  `set_cosmo_related`), as pycosmolike's `tests/camb_inputs.py` builds them from CAMB directly;
+  `set_cosmo_related`). Cobaya hands the theory block's `extra_args` to CAMB in one `camb.set_params` call, as in
+  the likelihood's own runs, so `k_per_logint` (20 in the data challenge's EXAMPLE_MCMC.yaml) takes effect.
+  pycosmolike's `likelihood_tables` (`cosmology/camb_run.py`), like the Fisher paper's Provider
+  (cpip-fisher-2025, `cocoa_dvcalc.py`), calls `set_matter_power` a second time without it, which resets CAMB's
+  `Transfer.k_per_logint` to 0 (CAMB's default k spacing): Its tables are those of a run without `k_per_logint`.
+  At the DC1 real-space ML point the two differ by Delta chi^2 = 0.0075 (`docs/checks/outside-dc1.md`); the parameter
+  `omegam` should be a sampled input, as in EXAMPLE_MCMC.yaml, since `omegam` derived by CAMB (a run sampling
+  `omch2`) differs from the input by about 5e-7 (the neutrino density's approximation in the yaml's `omegach2`),
+  a further Delta chi^2 of about 1e-4;
 - "tables": a theory component that provides `pycosmolike_tables`, the tables themselves (the keys of
   `cosmology.TablesProvider`), as the tests do with saved CAMB tables.
 
@@ -105,7 +113,7 @@ class CobayaTables(Provider):
         dict from z to S on the k grid, as the theory block returns it); the redshifts it lacks are returned, and
         left unsuppressed, as in cocoa_roman_real's `set_cosmo_related`.
 
-        Replaces: roman_real/likelihood/_cosmolike_prototype_base.py#_cosmolike_prototype_base.set_cosmo_related
+        Corresponds to: roman_real/likelihood/_cosmolike_prototype_base.py#_cosmolike_prototype_base.set_cosmo_related
         (the suppression).
         """
         nz, missing = len(self.z_2D), []
@@ -119,7 +127,8 @@ class CobayaTables(Provider):
     def tables(self) -> dict:
         """The tables at the current point: ln P in (Mpc/h)^3 on log10 k in h/Mpc and `z_2D` (z fastest), G(z) =
         sqrt(P_lin(k_G, z)/P_lin(k_G, 0)) (1 + z) on the distances' grid up to the last node of `z_2D`, normalized
-        there, and chi(z) in Mpc/h. Replaces: cocoa_roman_real's `set_cosmo_related` (CAMB without the emulators)."""
+        there, and chi(z) in Mpc/h. Corresponds to: cocoa_roman_real's `set_cosmo_related` (CAMB without the
+        emulators)."""
         p = self.provider
         h = p.get_param("H0")/100.0
         k = 10.0**self.log10k
@@ -155,12 +164,13 @@ class CosmolikeLikelihood(_CobayaLikelihood):
     Options (the likelihood's block of a Cobaya run)
     -------------------------------------------------
     config : str
-        A pycosmolike YAML configuration, or a `.dataset` file (today's format; its folder holds its files).
+        A pycosmolike YAML configuration, or a `.dataset` file (CosmoLike's format; its folder holds its files).
     cosmology_tables : str, default: "camb"
         "camb" (Cobaya's theory code, `CobayaTables`) or "tables" (a theory component providing
         `pycosmolike_tables`).
     kmax_boltzmann : float, default: 5.0
-        The theory code's k_max in 1/Mpc (the data challenge's, as pycosmolike's `tests/camb_inputs.py`).
+        The theory code's k_max in 1/Mpc (the data challenge's EXAMPLE_MCMC.yaml; cocoa_roman_real's likelihood
+        yaml files set 7.5).
     force : bool, default: False
         Recompute every product at every point (for timing).
     use_baryon_pca : bool, default: False
@@ -217,7 +227,7 @@ class CosmolikeLikelihood(_CobayaLikelihood):
             tables = self.cobaya_tables
         params = {k: v for k, v in params_values.items() if k != "_derived"}
         # Nothing unless another Model took the globals since (one active Model per process; README, The
-        # object-oriented package).
+        # classes).
         self.model.activate()
         self.model.update(params, tables, force=self.force)
         self.theory_vector = self.model.compute_data_vector(self.like.mask)

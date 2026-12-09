@@ -6,21 +6,21 @@ Model : One point: `Model.from_config(cfg)` once per run, then `model.update(par
 
 Notes
 -----
-While the families run on the legacy translation (`pycosmolike._cosmolike`), they share CosmoLike's global
+While the families run on the translation (`pycosmolike._translated`), they share CosmoLike's global
 structures, so only one `Model` is active in a process at a time: `from_config` resets the globals
 (`initial_setup`) and every family then writes its state into them, in the order of the likelihood's
-`initialize` (cocoa_roman_real's `likelihood/_cosmolike_prototype_base.py`), which the legacy caches depend on.
-The rule is enforced (`pycosmolike.ownership`): once another `Model` is set up, or a covariance is made without a
-model, `update` and `compute_data_vector` of the earlier model raise `RuntimeError`; `activate` sets it up again and
+`initialize` (cocoa_roman_real's `likelihood/_cosmolike_prototype_base.py`), which the translation's caches depend on.
+The rule is enforced (`pycosmolike.support.ownership`): once another `Model` is set up, or a covariance is made without
+a model, `update` and `compute_data_vector` of the earlier model raise `RuntimeError`; `activate` sets it up again and
 moves it back to its last point. The configuration's `accuracy.cosmolike_version` is written into
-`pycosmolike.settings` at the setup (the legacy translation reads it there), and the model raises if the package's
+`pycosmolike.support.settings` at the setup (the translation reads it there), and the model raises if the package's
 setting is changed after it.
 
 """
 
 import numpy as np
 
-from pycosmolike import ownership, settings
+from pycosmolike.support import ownership, settings
 from pycosmolike.config import Config
 from pycosmolike.cosmology import Cosmology, Provider, TablesProvider
 from pycosmolike.datavector import DataVector
@@ -78,23 +78,46 @@ class Model:
         self.lenses = GalaxyDensity(cfg, self.survey.lenses, self.survey.sources)
         self.tracers = [self.sources, self.lenses]
         self.two_point = TwoPoint(cfg)
+        self._check_options()
         self._token = None  # This model's claim on the globals (`ownership`), taken by `_setup`.
         self._last = None  # (params, provider) of the last `update`, for `activate`.
 
+    def _check_options(self) -> None:
+        """Refuse, with a `ValueError` and CosmoLike's reason, the combinations of options its two-point engines stop
+        on: the HOD's spectra (`tracers.include_HOD_GX` 1) in galaxy-galaxy lensing or clustering outside Limber, and
+        with TATT alignments in galaxy-galaxy lensing.
+
+        Corresponds to: cosmolike/cosmo2D.c#C_gs_tomo_limber_work, cosmolike/cosmo2D.c#C_gg_tomo_limber_work (their
+        checks of the HOD).
+        """
+        from pycosmolike._translated.cosmolike import IA
+        if self.lenses.include_HOD_GX != 1:
+            return
+        flags = self.layout.flags
+        if flags["gs"] and self.two_point.adopt_limber_gs != 1:
+            raise ValueError("tracers.include_HOD_GX 1 with twopoint.adopt_limber_gs 0: HOD C_l^gs is Limber-only "
+                             "(set adopt_limber_gs = 1)")
+        if flags["gg"] and self.two_point.adopt_limber_gg != 1:
+            raise ValueError("tracers.include_HOD_GX 1 with twopoint.adopt_limber_gg 0: HOD C_l^gg is Limber-only "
+                             "(set adopt_limber_gg = 1)")
+        if flags["gs"] and self.sources.IA_model == IA.IA_MODEL_TATT:
+            raise ValueError("tracers.include_HOD_GX 1 with tracers.IA_model 1 (TATT): TATT with HOD has no "
+                             "tree-level density leg (HOD C_l^gs supports NLA only)")
+
     @classmethod
     def from_config(cls, cfg: Config) -> "Model":
-        """Build the model and write its fixed part into the legacy globals (the setup, once per run)."""
+        """Build the model and write its fixed part into the translation's globals (the setup, once per run)."""
         model = cls(cfg)
         model._setup()
         return model
 
     def _setup(self) -> None:
-        """The setup, in the order of the likelihood's `initialize` (the legacy caches depend on it)."""
-        from pycosmolike.numerics import log
-        from pycosmolike._cosmolike.cosmolike import generic_interface as gi
+        """The setup, in the order of the likelihood's `initialize` (the translation's caches depend on it)."""
+        from pycosmolike._translated.lib import log
+        from pycosmolike._translated.cosmolike import generic_interface as gi
         cfg = self.cfg
         self._token = ownership.claim()  # First: from here on, an earlier model's globals are gone.
-        settings.set_cosmolike_version(cfg.accuracy.cosmolike_version)  # For the legacy translation's readers.
+        settings.set_cosmolike_version(cfg.accuracy.cosmolike_version)  # For the translation's readers.
         gi.initial_setup()
         self.halo.apply()
         self.layout.apply()
@@ -128,6 +151,7 @@ class Model:
 
         """
         self.require_active("update")
+        self.lenses.check_params(params)  # Before anything is computed.
         provider = tables if isinstance(tables, Provider) else TablesProvider(tables)
         self._last = (dict(params), provider)
         self.cosmology.update(provider, force=force)
@@ -144,12 +168,12 @@ class Model:
         return DataVector(self, mask).compute()
 
     def is_active(self) -> bool:
-        """Whether this model set up CosmoLike's global structures last (`pycosmolike.ownership`)."""
+        """Whether this model set up CosmoLike's global structures last (`pycosmolike.support.ownership`)."""
         return ownership.holds(self._token)
 
     def require_active(self, what: str) -> None:
         """Raise `RuntimeError` unless this model is the active one (one active `Model` per process; README, The
-        object-oriented package)."""
+        classes)."""
         if self._token is None:
             raise RuntimeError(f"Model.{what}: the model is not set up (build it with Model.from_config)")
         if not ownership.holds(self._token):
@@ -157,7 +181,7 @@ class Model:
                                "global structures after this one, so this model's state is gone; call "
                                "model.activate() to set it up again (one active Model per process)")
         if settings.cosmolike_version != self.cfg.accuracy.cosmolike_version:
-            raise RuntimeError(f"Model.{what}: pycosmolike.settings.cosmolike_version is "
+            raise RuntimeError(f"Model.{what}: pycosmolike.support.settings.cosmolike_version is "
                                f"{settings.cosmolike_version!r}, but this model was set up with "
                                f"{self.cfg.accuracy.cosmolike_version!r} (accuracy.cosmolike_version); the version "
                                "is fixed for a model, its caches are not keyed on it")

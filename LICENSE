@@ -2,11 +2,11 @@ MIT License
 
 Copyright (c) 2025 CosmoLike (cocoa-cosmolike-core); Copyright (c) 2021 CosmoLike (cocoa_roman_real)
 Copyright (c) 2026 Kaili Cao (the Python translation)
-Copyright (c) 2017 rxi (log.c, translated in pycosmolike/numerics/log.py)
+Copyright (c) 2017 rxi (log.c, translated in pycosmolike/_translated/lib/log.py)
 Copyright (c) 2001-2024 Python Software Foundation (CPython's cmathmodule.c, followed by clog, cexp, and csin in
-pycosmolike/numerics/accel.py; PSF License Agreement, in LICENSES/CPython-PSF-2.0.txt)
+pycosmolike/kernels/_complex.py; PSF License Agreement, in LICENSES/CPython-PSF-2.0.txt)
 Copyright (c) 2005-2025 NumPy Developers (NumPy's complex division, followed by cdiv_np in
-pycosmolike/numerics/accel.py; BSD 3-Clause License, in LICENSES/NumPy-BSD-3-Clause.txt)
+pycosmolike/kernels/_complex.py; BSD 3-Clause License, in LICENSES/NumPy-BSD-3-Clause.txt)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

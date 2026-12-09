@@ -1,38 +1,26 @@
-"""The Fourier-space 3x2pt data vector of CoCoA's Roman Fourier project, as its likelihood computes it.
+"""The Fourier-space inputs and comparisons of CoCoA's Roman Fourier project (github.com/CosmoLike/cocoa_roman_fourier).
 
-cocoa_roman_fourier (github.com/CosmoLike/cocoa_roman_fourier, cloned into the build folder, driver.BUILD) binds the
-core's Fourier templates: init_binning -> init_binning_fourier, init_data_fourier -> init_data_Mx2pt_N<1,3>,
-compute_data_vector_masked -> compute_Mx2pt_N_masked<1,3>({0,1,2}). This script drives that module
-(built by the external harness into <build>/fourier/c-<variant>/) through the calls of the
-project's likelihood (likelihood/_cosmolike_prototype_base.py: initialize, set_cosmo_related,
-set_source_related, set_lens_related, internal_get_datavector), with combo_3x2pt.yaml's defaults and
-the data challenge's overrides (data_challenge1_fourier_medium/EXAMPLE_MCMC.yaml: accuracyboost 1,
-kmax_boltzmann 20, NLA, IA_redshift_evolution 3, ggl_exclude [[7,0],[7,1]]).
-
-pycosmolike has no translation of this project's interface.cpp; "py" runs the same calls on the
-translation of the real-space interface, with the three Fourier bindings above replaced by direct
-calls of the translated core templates (pycosmolike._cosmolike.cosmolike.generic_interface).
+The project's likelihood (likelihood/_cosmolike_prototype_base.py) builds its CAMB tables on grids of its own, which
+`camb` reproduces, with combo_3x2pt.yaml's defaults and the data challenge's settings
+(data_challenge1_fourier_medium/EXAMPLE_MCMC.yaml: accuracyboost 1, kmax_boltzmann 20). `compare` gives, for two
+Fourier vectors, their differences on the challenge's mask and Delta chi^2 under its covariance, for the whole vector
+and per probe. The dataset folder is fourier/dc1_fourier/ in the inputs' folder (PYCOSMOLIKE_DATA).
 
 Usage:
   python fourier_project.py camb <params.json> <out.npz> [kmax_boltzmann] [pk_z_refinement]
-  python fourier_project.py dv <c:VARIANT|py> <params.json> <camb.npz> <out.npy> [limber_gs] [limber_gg]
   python fourier_project.py compare <a> <b> [label]      (.npy, .npz with key limber/base, or .modelvector)
 """
-import faulthandler
 import json
 import os
 import sys
-import time
-import types
 
 import numpy as np
 
-import driver
-
-FOLDER = os.path.join(driver.BUILD, "fourier", "dc1_fourier")  # links to the challenge's files
+BUILD = os.environ.get("PYCOSMOLIKE_DATA", "")  # read by compare only
+FOLDER = os.path.join(BUILD, "fourier", "dc1_fourier")  # links to the challenge's files
 DATASET = "dc1.dataset"
 MASK = os.path.join(FOLDER, "dc1.mask")
-COV = os.path.join(driver.BUILD, "challenge_lfs", "fourier", "cov_dc1")
+COV = os.path.join(BUILD, "challenge_lfs", "fourier", "cov_dc1")
 BLOCKS = [("C_EE", 0, 540), ("C_gs", 540, 1470), ("C_gg", 1470, 1590)]
 
 
@@ -99,73 +87,6 @@ def camb_main(par_file, out_file, kmax_boltzmann=20.0, zref=2):
 
 
 # --------------------------------------------------------------------------------------------------
-# The module, C or Python
-# --------------------------------------------------------------------------------------------------
-def load(which):
-    """'c:<variant>' for build/fourier/c-<variant>/cosmolike_roman_fourier_interface.so; 'py' for pycosmolike."""
-    if which.startswith("c:"):
-        import importlib
-        sys.path.insert(0, os.path.join(driver.BUILD, "fourier", "c-" + which[2:]))
-        return driver._wrap(importlib.import_module("cosmolike_roman_fourier_interface"))
-    ci = driver.load("py")
-    from pycosmolike._cosmolike.cosmolike import generic_interface as gi
-    ORD = np.array([0, 1, 2], dtype=np.int32)
-    d = dict(vars(ci))
-    # interface.cpp lines 184-191: init_binning binds init_binning_fourier.
-    d["init_binning"] = driver._arrays(lambda ncl_bins, lmin, lmax, lmax_shear:
-                                       gi.init_binning_fourier(ncl_bins, lmin, lmax, lmax_shear))
-    # lines 199-208: init_data_Mx2pt_N<1,3>(cov, mask, data, {0, 1, 2}).
-    d["init_data_fourier"] = lambda COV, MASK, DATA: gi.init_data_Mx2pt_N(1, 3, COV, MASK, DATA, ORD)
-    # lines 510-518: compute_Mx2pt_N_masked<1,3>({0, 1, 2}).
-    d["compute_data_vector_masked"] = lambda: gi.compute_Mx2pt_N_masked(1, 3, ORD).tolist()
-    d["compute_chi2"] = lambda datavector: gi.IP.get_instance().get_chi2(np.asarray(datavector, dtype=float))
-    return types.SimpleNamespace(**d)
-
-
-def initialize(ci, ds, limber_gs=0, limber_gg=0, ggl_exclude=(7, 0, 7, 1)):
-    """The project likelihood's initialize() for probe '3x2pt' (use_emulator 0, external_nz_modeling 0)."""
-    ci.initial_setup()
-    ci.init_probes(possible_probes="3x2pt")
-    ci.init_binning(int(ds["n_cl"]), int(float(ds["l_min"])), int(float(ds["l_max"])), int(float(ds["l_max_shear"])))
-    ci.init_ggl_exclude(np.array(ggl_exclude, dtype=np.int32).flatten())
-    ci.set_log_level_info()
-    ci.init_photoz_histogram_akima(enabled=0, preparation_factor=3)
-    ci.init_photoz_conventions(interpolation_type=0, zmid_convention=0)
-    ci.init_fpt_internal_boost(internal_boost=1.0)
-    ci.init_nonlimber_accuracy_boost(nonlimber_boost=1.0)
-    ci.init_adopt_limber_gs(adopt_limber_gs=int(limber_gs))
-    ci.init_adopt_limber_gg(adopt_limber_gg=int(limber_gg))
-    ci.init_include_HOD_GX(include_HOD_GX=0)
-    ci.init_include_halo_IA(include_halo_IA=0)
-    ci.init_accuracy_boost(accuracy_boost=1.0, integration_accuracy=0)
-    ci.init_cosmo_runmode(is_linear=False)
-    ci.init_redshift_distributions_from_files(
-        lens_multihisto_file=ds["nz_lens_file"], lens_ntomo=int(ds["lens_ntomo"]),
-        source_multihisto_file=ds["nz_source_file"], source_ntomo=int(ds["source_ntomo"]))
-    ci.init_data_fourier(ds["cov_file"], ds["mask_file"], ds["data_file"])
-    ci.init_IA(ia_model=0, ia_redshift_evolution=3, ia_code=0)
-    ci.init_bias(bias_model=np.array([0, 0, 0, 1, 0, 0], dtype=float))
-
-
-def dv_main(which, par_file, camb_npz, out, limber_gs=0, limber_gg=0):
-    if os.environ.get("TRACE_EVERY"):
-        faulthandler.dump_traceback_later(float(os.environ["TRACE_EVERY"]), repeat=True)
-    t0 = time.time()
-    ci = load(which)
-    ds = driver.read_dataset(FOLDER, DATASET)
-    initialize(ci, ds, int(limber_gs), int(limber_gg))
-    t1 = time.time()
-    driver.set_params(ci, camb_npz, json.load(open(par_file)))  # set_cosmo, source, lens related
-    dv = np.array(ci.compute_data_vector_masked())
-    t2 = time.time()
-    chi2 = float(ci.compute_chi2(dv))
-    np.save(out, dv)
-    print(f"{which} limber gs/gg {limber_gs}/{limber_gg}: init {t1-t0:.1f} s, data vector {t2-t1:.1f} s, "
-          f"{dv.size} entries, chi2 vs challenge (module's own) {chi2:.4f} -> {out}", flush=True)
-    os._exit(0)
-
-
-# --------------------------------------------------------------------------------------------------
 # Comparisons
 # --------------------------------------------------------------------------------------------------
 def read(f):
@@ -177,9 +98,21 @@ def read(f):
     return np.loadtxt(f)[:, 1]
 
 
+def load_cov(f, n):
+    """The challenge's covariance, a CosmoCov file of 10 columns (i, j, ..., Gaussian, non-Gaussian), as the full
+    n x n matrix of the two parts' sum."""
+    t = np.loadtxt(f, usecols=(0, 1, 8, 9))
+    i, j = t[:, 0].astype(int), t[:, 1].astype(int)
+    i0 = i.min()
+    C = np.zeros((n, n))
+    C[i - i0, j - i0] = t[:, 2] + t[:, 3]
+    C[j - i0, i - i0] = t[:, 2] + t[:, 3]
+    return C
+
+
 def compare_main(fa, fb, label=""):
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from chi2 import load_cov
+    if not BUILD:
+        sys.exit("compare reads the challenge's mask and covariance from the folder in PYCOSMOLIKE_DATA")
     a, b, mask = read(fa), read(fb), np.loadtxt(MASK)[:, 1] > 0
     C = load_cov(COV, a.size)
     d = a - b
@@ -196,7 +129,5 @@ if __name__ == "__main__":
     cmd, args = sys.argv[1], sys.argv[2:]
     if cmd == "camb":
         camb_main(args[0], args[1], *(float(a) for a in args[2:]))
-    elif cmd == "dv":
-        dv_main(*args)
     elif cmd == "compare":
         compare_main(*args)

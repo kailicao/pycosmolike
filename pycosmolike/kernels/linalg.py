@@ -1,17 +1,16 @@
 """The inverse covariance's masks and fill.
 
-From the translation's Numba kernels (the `legacy` branch's pycosmolike/legacy/cosmolike/, the module named above each),
-in their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The
-translation's modules in `_cosmolike/` import them from here; the `legacy` branch keeps its own copies beside their
-plain loops, the reference.
+The translation's Numba kernels (of the module in `pycosmolike/_translated/` named above each), in their
+operations: array-in, array-out functions with no state, the twins each kernel inlines included. The translation's
+modules import them from here.
 
 """
 
-from pycosmolike.kernels import _accel as accel
+from pycosmolike.kernels import _accel
 
 
-# From pycosmolike/legacy/cosmolike/generic_interface.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/generic_interface.py
+@_accel.njit
 def _set_inv_cov_masks_nb(ndata, mask, index_sqzd, cov, inv_cov, cov_sqzd, inv_cov_sqzd):
     """Numba kernel of IP_set_inv_cov's last two loops: the mask applied again to the inverse (mirrored), then the
     squeezed copies of the covariance and the inverse, in the plain loops' order and operations.
@@ -35,8 +34,8 @@ def _set_inv_cov_masks_nb(ndata, mask, index_sqzd, cov, inv_cov, cov_sqzd, inv_c
     return True
 
 
-# From pycosmolike/legacy/cosmolike/generic_interface.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/generic_interface.py
+@_accel.njit
 def _set_inv_cov_fill_nb(table, ncols, mask, Ndata, cov):
     """Numba kernel of IP_set_inv_cov's loops over the file's rows (3, 4, or 10 columns), in their order and
     operations: the entry (j, k), masked by get_mask(j) and get_mask(k) off the diagonal, mirrored to (k, j).

@@ -5,15 +5,16 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pycosmolike"
 version = "0.0.1"
-description = "CosmoLike in Python: an object-oriented version, covering the Roman data challenge's data vectors and covariance"
+description = "CosmoLike in Python: classes covering the Roman data challenge's data vectors and covariance"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSES/*"]  # LICENSES/: the texts of the parts under other licenses
 requires-python = ">=3.13"  # math.fma, for the C's fma
-dependencies = ["numpy", "scipy", "numba", "llvmlite"]  # Numba: the compiled kernels (kernels/, numerics/accel.py)
+dependencies = ["numpy", "scipy", "numba", "llvmlite"]  # Numba: the compiled kernels (kernels/, support/accel.py)
 
 [project.optional-dependencies]
 yaml = ["pyyaml"]  # Config.from_yaml
+camb = ["camb"]  # cosmology.camb_run: likelihood_tables, camb_tables
 
 [tool.setuptools.packages.find]
 include = ["pycosmolike*"]

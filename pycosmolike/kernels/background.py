@@ -1,9 +1,8 @@
 """The cosmology's interpolators (chi, a(chi), D and f, P(k, a)), the growth rate, the Limber nodes.
 
-From the translation's Numba kernels (the `legacy` branch's pycosmolike/legacy/cosmolike/, the module named above each),
-in their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The
-translation's modules in `_cosmolike/` import them from here; the `legacy` branch keeps its own copies beside their
-plain loops, the reference.
+The translation's Numba kernels (of the module in `pycosmolike/_translated/` named above each), in their
+operations: array-in, array-out functions with no state, the twins each kernel inlines included. The translation's
+modules import them from here.
 
 """
 
@@ -11,11 +10,11 @@ import math
 
 import numpy as np
 
-from pycosmolike.kernels import _accel as accel
+from pycosmolike.kernels import _accel
 
 
-# From pycosmolike/legacy/cosmolike/cosmo3D.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/cosmo3D.py
+@_accel.njit_inline
 def _bisect_index_nb(x, n, q):
     """Twin of bisect_index for the Numba kernels (accel.py), in its operations: the same bracket."""
     ilo = 0
@@ -29,8 +28,8 @@ def _bisect_index_nb(x, n, q):
     return ilo
 
 
-# From pycosmolike/legacy/cosmolike/cosmo3D.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/cosmo3D.py
+@_accel.njit_inline
 def _a_chi_nb(io_chi, args):
     """Twin of a_chi for the Numba kernels (accel.py), in its operations: the same bracket, the same interpolation.
 
@@ -60,8 +59,8 @@ def _a_chi_nb(io_chi, args):
     return 1.0/(1.0+z)
 
 
-# From pycosmolike/legacy/cosmolike/cosmo3D.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/cosmo3D.py
+@_accel.njit_inline
 def _piecewise_index_nb(q, nseg, start, xmin, inv_dx, n_total):
     """Twin of piecewise_index for the Numba kernels (accel.py), in its operations: the same bracket.
 
@@ -78,8 +77,8 @@ def _piecewise_index_nb(q, nseg, start, xmin, inv_dx, n_total):
     return j
 
 
-# From pycosmolike/legacy/cosmolike/cosmo3D.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/cosmo3D.py
+@_accel.njit_inline
 def _chi_all_nb(a, args):
     """Twin of chi_all for the Numba kernels (accel.py), in its operations.
 
@@ -112,8 +111,8 @@ def _chi_all_nb(a, args):
     return chi_interp / coverH0, dchidz / coverH0 / (a * a)
 
 
-# From pycosmolike/legacy/cosmolike/cosmo3D.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/cosmo3D.py
+@_accel.njit_inline
 def _hoverh0_nb(a, args):
     """Twin of hoverh0 (1/dchi_dz(a), dchi_dz(a) = a^2 dchi_da(a)) for the Numba kernels, in its operations.
 
@@ -123,8 +122,8 @@ def _hoverh0_nb(a, args):
     return 1.0/((a*a)*dchida)
 
 
-# From pycosmolike/legacy/cosmolike/cosmo3D.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/cosmo3D.py
+@_accel.njit_inline
 def _norm_growfac_all_nb(a, normalize_z0, args):
     """Twin of norm_growfac_all for the Numba kernels (accel.py), in its operations.
 
@@ -152,8 +151,8 @@ def _norm_growfac_all_nb(a, normalize_z0, args):
     return D, f
 
 
-# From pycosmolike/legacy/cosmolike/generic_interface.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/generic_interface.py
+@_accel.njit
 def _set_growth_rate_nb(G_nz, stencil_width, zgrid, ggrid, f):
     """Numba kernel of set_growth's loop that fills the growth rate f = 1 - (1 + z) dG/dz / G at each node from the
     five-point Lagrange derivative of G, in the plain loop's operations and order.
@@ -186,8 +185,8 @@ def _set_growth_rate_nb(G_nz, stencil_width, zgrid, ggrid, f):
         f[i] = 1.0 - (1.0 + zi)*dGdz/ggrid[i]
 
 
-# From pycosmolike/legacy/cosmolike/cosmo3D.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/cosmo3D.py
+@_accel.njit_inline
 def _p_read_nb(k, j, dy, args):
     """One element of _p_at_a_nb's loop (the bilinear read of ln P at wavenumber k in the z cell j, dy), for the Numba
     kernels, in its operations. Parameters: k; j, dy: from _p_zcell_nb; args, the tuple of p_at_a_args. Returns:
@@ -209,8 +208,8 @@ def _p_read_nb(k, j, dy, args):
     return math.exp(out_lnP) / (coverH0 * coverH0 * coverH0)
 
 
-# From pycosmolike/legacy/cosmolike/cosmo3D.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/cosmo3D.py
+@_accel.njit_inline
 def _p_zcell_nb(a, args):
     """The z half of p_lin_at_a's and p_nonlin_at_a's read (the z cell j and its fraction dy at scale factor a), for
     the Numba kernels (accel.py), in their operations. Parameters: a; args, the tuple of p_at_a_args. Returns:
@@ -224,8 +223,8 @@ def _p_zcell_nb(a, args):
     return j, dy
 
 
-# From pycosmolike/legacy/cosmolike/cosmo3D.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/cosmo3D.py
+@_accel.njit_inline
 def _p_lin_nb(k, a, args):
     """Twin of p_lin for the Numba kernels (accel.py), in its operations.
 
@@ -254,8 +253,8 @@ def _p_lin_nb(k, a, args):
     return math.exp(out_lnP) / (coverH0 * coverH0 * coverH0)
 
 
-# From pycosmolike/legacy/cosmolike/cosmo3D.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/cosmo3D.py
+@_accel.njit_inline
 def _f_growth_nb(z, args):
     """Twin of f_growth for the Numba kernels (accel.py), in its operations.
 
@@ -272,8 +271,8 @@ def _f_growth_nb(z, args):
     return fj + dy * (fj1 - fj)
 
 
-# Written for Cosmology.nodes (not in the legacy translation).
-@accel.njit
+# Written for Cosmology.nodes (not in the translation).
+@_accel.njit
 def _nodes_nb(lower, upper, n, x, w, chi_args, G_args, out):
     """The cosmology at the nodes of an n-point Gauss-Legendre rule on each panel [lower[q], upper[q]], panel after
     panel, into out[CN_NPARAMS][npanels*n]: a, the weight, chi(a), D(a), H(a)/H0, and dchi/da (in the columns of
@@ -306,7 +305,7 @@ def _nodes_nb(lower, upper, n, x, w, chi_args, G_args, out):
             out[5, p] = dchida
 
 
-# From pycosmolike/legacy/cosmolike/cosmo3D.py
+# From pycosmolike/_translated/cosmolike/cosmo3D.py
 def sigma2_spline_coeffs(values: np.ndarray, count: int, spacing: float, coeff: np.ndarray,
                          scratch: np.ndarray) -> None:
     """The natural cubic spline's C_j = S''(x_j)/2 on a uniform grid, by forward elimination and back substitution.
@@ -337,11 +336,11 @@ def sigma2_spline_coeffs(values: np.ndarray, count: int, spacing: float, coeff: 
         coeff[node] -= scratch[node]*coeff[node+1]
 
 
-_sigma2_spline_coeffs_nb = accel.njit_inline(sigma2_spline_coeffs)
+_sigma2_spline_coeffs_nb = _accel.njit_inline(sigma2_spline_coeffs)
 
 
-# From pycosmolike/legacy/cosmolike/cosmo3D.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo3D.py
+@_accel.njit
 def _set_chi_bucket_index_nb(x, nz, idx):
     """Numba kernel of set_chi_bucket_index's two loops, in their operations: the check that chi(z) increases, then
     the bracket of each bucket's lower edge, written into idx [2 nz]. Returns (True, dx), or (False, 0) where chi(z)
@@ -360,7 +359,7 @@ def _set_chi_bucket_index_nb(x, nz, idx):
     return True, dx
 
 
-@accel.njit
+@_accel.njit
 def _p_at_a_nb(table, nk, nz, j, dy, log10k_min, inv_dx, coverH0, k, n, out):
     """Numba kernel of the loops of p_lin_at_a and p_nonlin_at_a (without baryons), which are the same: the
     bilinear read of ln P in (log10 k, z) at the fixed z cell j, dy, for n wavenumbers, in the plain loop's
@@ -388,7 +387,7 @@ def _p_at_a_nb(table, nk, nz, j, dy, log10k_min, inv_dx, coverH0, k, n, out):
         out[m] = math.exp(out_lnP) / (coverH0 * coverH0 * coverH0)
 
 
-@accel.njit
+@_accel.njit
 def _sigma2_fields_input_nb(power, nk, lower, fraction_z, first, ninput, lnkin, dlnk, bias, input):
     """Numba kernel of sigma2_fields_build's step 3a (the FFT input at one scale factor, zero-padded), in the plain
     loop's operations.
@@ -411,7 +410,7 @@ def _sigma2_fields_input_nb(power, nk, lower, fraction_z, first, ninput, lnkin, 
         input[node] = 0.0
 
 
-@accel.njit
+@_accel.njit
 def _sigma2_fields_product_nb(forward, kernel, nmode, product):
     """Numba kernel of sigma2_fields_build's product of the forward FFT and one Mellin kernel (step 3b), in the
     plain loop's operations.
@@ -430,7 +429,7 @@ def _sigma2_fields_product_nb(forward, kernel, nmode, product):
         product[mode, 1] = imag_product
 
 
-@accel.njit
+@_accel.njit
 def _sigma2_fields_rows_nb(radial, derivative, nradial, lnR0, dlnk, nfft, bias, a, padding, nmass, dlnm, coeff,
                            scratch, variance, slope):
     """Numba kernel of sigma2_fields_build's steps 3c-3d at one scale factor (normalization, the mass slope, and
@@ -466,7 +465,7 @@ def _sigma2_fields_rows_nb(radial, derivative, nradial, lnR0, dlnk, nfft, bias, 
     return True
 
 
-@accel.njit
+@_accel.njit
 def _sigma2_field_read_nb(values, lnm0, lnm1, dlnm, amin, da, nmass, na, M, a):
     """Numba twin of sigma2_field_read's bilinear read (sections 1 and 3), for kernels that read the sigma tables:
     the same clamps and operations in the same order, so the same value. The caller has checked M and a, built the

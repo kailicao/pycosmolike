@@ -1,9 +1,8 @@
-"""The halo model's kernels: the mass function, bias, concentration, NFW profile, and the halo-model covariance's
-moments, response, and trispectrum.
+"""The halo model's kernels: the mass function, bias, concentration, NFW profile, the 1-halo sums of the HOD galaxy
+spectra, and the halo-model covariance's moments, response, and trispectrum.
 
-Moved from the translation's modules (`pycosmolike/_cosmolike/`, the module named above each; the `legacy` branch keeps
-them beside their plain loops), in their operations: array-in, array-out functions with no state. The translation's
-modules import them from here.
+The kernels of the translation's modules (`pycosmolike/_translated/`, the module named above each), in their
+operations: array-in, array-out functions with no state. The translation's modules import them from here.
 
 """
 
@@ -11,7 +10,7 @@ import math
 
 import numpy as np
 
-from pycosmolike.kernels import _accel as accel
+from pycosmolike.kernels import _accel
 from pycosmolike.kernels.background import (_sigma2_field_read_nb)
 
 CONCENTRATION_BHATTACHARYA_2013 = 0  # halo.py's CONCENTRATION_BHATTACHARYA_2013
@@ -21,8 +20,8 @@ NFW_TASY = 50.0  # halo.py's NFW_TASY
 delta_c = 1.686  # halo.py's delta_c
 
 
-# From pycosmolike/legacy/cosmolike/halo.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/halo.py
+@_accel.njit
 def _hb1nu_core_nb(nu, p):
     """Numba twin of hb1nu_core, for kernels: the same formulas and operations, with the coefficients packed in an
     array.
@@ -44,7 +43,7 @@ def _hb1nu_core_nb(nu, p):
         + p[4] * nu_beta + p[5] * nu_gamma
 
 
-@accel.njit
+@_accel.njit
 def _fnu_core_nb(nu, p):
     """Numba twin of fnu_core, for kernels: the same formulas and operations, with the parameters packed in an
     array.
@@ -62,7 +61,7 @@ def _fnu_core_nb(nu, p):
         math.exp(-p[3]*nu*nu/2.)
 
 
-@accel.njit
+@_accel.njit
 def _conc_nb(model, variance_table, lnm0, lnm1, dlnm, amin, da, nmass, na, m, a):
     """Numba twin of conc, for kernels: the same fits and operations; the cb variance is read through
     _sigma2_field_read_nb, as sigma2 reads it (exp of the table value, times a twice).
@@ -86,7 +85,7 @@ def _conc_nb(model, variance_table, lnm0, lnm1, dlnm, amin, da, nmass, na, m, a)
     return c
 
 
-@accel.njit
+@_accel.njit
 def _nfw_pos_nb(lim0, inv_spacing, n_nodes, lnt):
     """Numba twin of nfw_pos: (i, frac) of ln t on the nfw_ grid, the same clamps and operations."""
     pos = (max(lnt, lim0) - lim0)*inv_spacing
@@ -97,7 +96,7 @@ def _nfw_pos_nb(lim0, inv_spacing, n_nodes, lnt):
     return i, frac
 
 
-@accel.njit
+@_accel.njit
 def _nfw_um_nb(tab, lim0, inv_spacing, n_nodes, c, x, lnx, ln1c):
     """Numba twin of nfw_um, for kernels: the same table reads, series and operations (each a*b + c rounded twice,
     as the Python reference does).
@@ -132,8 +131,121 @@ def _nfw_um_nb(tab, lim0, inv_spacing, n_nodes, c, x, lnx, ln1c):
     return (Gx - Gu + ln1c) + 2.0*gu*sin_half*sin_half + (fu - 1.0/xu)*math.sin(c*x)
 
 
-# From pycosmolike/legacy/cosmolike/covariances/halo_cov.py
-@accel.njit
+@_accel.njit_inline
+def _nfw_pos4_lane_nb(lim0, inv_spacing, last_cell, lnt):
+    """One lane of nfw_pos4: (i, frac) of ln t, with max_pd's, round_pd's (toward zero), and min_pd's operations;
+    last_cell is float(n_nodes - 2)."""
+    clamped = lnt if lnt > lim0 else lim0     # simde_mm256_max_pd
+    pos = (clamped - lim0)*inv_spacing
+    trunc = np.trunc(pos)                      # simde_mm256_round_pd(TO_ZERO)
+    node = trunc if trunc < last_cell else last_cell  # simde_mm256_min_pd
+    return int(node), pos - node
+
+
+@_accel.njit_inline
+def _nfw_G_asym4_lane_nb(v, lnt):
+    """One lane of nfw_G_asym4: v(1 - 6v(1 - 20v(1 - 42v(1 - 72v)))) + ln t, fused as there."""
+    poly = _accel.fma(-72.0, v, 1.0)
+    poly = _accel.fma(-(42.0*v), poly, 1.0)
+    poly = _accel.fma(-(20.0*v), poly, 1.0)
+    poly = _accel.fma(-(6.0*v), poly, 1.0)
+    return _accel.fma(v, poly, lnt)
+
+
+@_accel.njit_inline
+def _nfw_um4_lane_nb(tab_f, tab_G, lim0, inv_spacing, last_cell, c, x, lnx, ln1c):
+    """One lane of nfw_um4: u m(c) of one node, by nfw_um4's operations on that lane (the table read where
+    NFW_TASY - t has its sign bit clear, the asymptotic series where it is set)."""
+    lnxu = lnx + ln1c
+    xu = (1.0 + c)*x
+    asym_u = math.copysign(1.0, NFW_TASY - xu) < 0.0  # movemask's sign bit
+    asym_x = math.copysign(1.0, NFW_TASY - x) < 0.0
+
+    # f(xu), G(xu): nfw_pos4 and nfw_read4, or the series
+    if not asym_u:
+        iu, frac_u = _nfw_pos4_lane_nb(lim0, inv_spacing, last_cell, lnxu)
+        Gu = _accel.fma(frac_u, tab_G[iu + 1] - tab_G[iu], tab_G[iu])
+        fu = _accel.fma(frac_u, tab_f[iu + 1] - tab_f[iu], tab_f[iu])
+    else:
+        v = 1.0/(xu*xu)
+        poly = _accel.fma(-56.0, v, 1.0)
+        poly = _accel.fma(-(30.0*v), poly, 1.0)
+        poly = _accel.fma(-(12.0*v), poly, 1.0)
+        poly = _accel.fma(-(2.0*v), poly, 1.0)
+        fu = poly/xu
+        Gu = _nfw_G_asym4_lane_nb(v, lnxu)
+
+    # G(x)
+    if not asym_x:
+        ix, frac_x = _nfw_pos4_lane_nb(lim0, inv_spacing, last_cell, lnx)
+        Gx = _accel.fma(frac_x, tab_G[ix + 1] - tab_G[ix], tab_G[ix])
+    else:
+        Gx = _nfw_G_asym4_lane_nb(1.0/(x*x), lnx)
+
+    # u m(c), section 4 of nfw_um4
+    two_gu = 2.0*(Gu - lnxu)
+    sin_half = math.sin((0.5*c)*x)
+    sin_full = math.sin(c*x)
+    g_diff = (Gx - Gu) + ln1c
+    f_term = fu - 1.0/xu
+    vsum = _accel.fma(two_gu*sin_half, sin_half, g_diff)
+    return _accel.fma(f_term, sin_full, vsum)
+
+
+@_accel.njit
+def _halo_1h_coarse_nb(tab, lim0, inv_spacing, n_nodes, n_coarse, lnk_first, k_step, dlnk, nnode, same,
+                       conc_a, r_a, lnr_a, ln1c_a, conc_b, r_b, lnr_b, ln1c_b, w_a, w_b, ln_coarse):
+    """The coarse ln k row of the 1-halo sum of p_gm or p_gg: at each coarse node c, ln of
+    sum_q u_a (w_a[q] u_b + w_b[q]), four nodes per step as the plain loop's nfw_um4 steps (per-lane partial sums
+    fused, added in lane order) and a scalar tail by nfw_um (_nfw_um_nb), unfused, as there.
+
+    Parameters: tab, nfw_.tab; lim0, inv_spacing, n_nodes, nfw_'s fields; n_coarse, lnk_first, k_step, dlnk, as in
+    the plain loop; nnode, the mass nodes; same, 1 when u_b = u_a (p_gm's same_conc, and p_gg, whose sum has one
+    profile: there the a set is the galaxy profile); conc_a, r_a, lnr_a, ln1c_a and conc_b, r_b, lnr_b, ln1c_b, the
+    nodes' c, r_s, ln r_s, ln(1 + c) of the two profiles (b unread when same); w_a, w_b, the weights (p_gm's W1, W0;
+    p_gg's W2, W1); ln_coarse, [n_coarse] output.
+    Returns -1, or the first coarse node whose sum is not positive (ln_coarse filled up to it).
+    """
+    tab_f = tab[0]
+    tab_G = tab[1]
+    last_cell = float(n_nodes - 2)
+    acc = np.empty(4)
+    for c in range(n_coarse):
+        lnk = lnk_first + (c*k_step)*dlnk
+        kj = math.exp(lnk)
+
+        for lane in range(4):
+            acc[lane] = 0.0
+        q = 0
+        while q <= nnode - 4:
+            for lane in range(4):
+                p = q + lane
+                um = _nfw_um4_lane_nb(tab_f, tab_G, lim0, inv_spacing, last_cell,
+                                      conc_a[p], kj*r_a[p], lnk + lnr_a[p], ln1c_a[p])
+                ug = um
+                if not same:
+                    ug = _nfw_um4_lane_nb(tab_f, tab_G, lim0, inv_spacing, last_cell,
+                                          conc_b[p], kj*r_b[p], lnk + lnr_b[p], ln1c_b[p])
+                acc[lane] = _accel.fma(um, _accel.fma(w_a[p], ug, w_b[p]), acc[lane])
+            q += 4
+        s = acc[0] + acc[1] + acc[2] + acc[3]  # simd_horizontal_sum
+
+        while q < nnode:
+            um = _nfw_um_nb(tab, lim0, inv_spacing, n_nodes, conc_a[q], kj*r_a[q], lnk + lnr_a[q], ln1c_a[q])
+            ug = um
+            if not same:
+                ug = _nfw_um_nb(tab, lim0, inv_spacing, n_nodes, conc_b[q], kj*r_b[q], lnk + lnr_b[q], ln1c_b[q])
+            s += um*(w_a[q]*ug + w_b[q])
+            q += 1
+
+        if not (s > 0):
+            return c
+        ln_coarse[c] = math.log(s)
+    return -1
+
+
+# From pycosmolike/_translated/cosmolike/covariances/halo_cov.py
+@_accel.njit
 def _halo_wynn_cov_nb(partial):
     """Numba twin of halo_wynn_cov, for the kernels of halo_moments_cov: the same table, guards and operations.
 
@@ -162,7 +274,7 @@ def _halo_wynn_cov_nb(partial):
     return estimate
 
 
-@accel.njit
+@_accel.njit
 def _halo_moments_cov_weights_nb(a, mass, hb, fp, model, variance_table, slope_table, lnm0, lnm1, dlnm, amin, da,
                                  tnmass, tna, tail_nodes, ntail, tail_nquad, mass_min, weights, concentration,
                                  completion):
@@ -213,14 +325,14 @@ def _halo_moments_cov_weights_nb(a, mass, hb, fp, model, variance_table, slope_t
                                                   mass_min, a[row])
 
 
-@accel.njit_parallel
+@_accel.njit_parallel
 def _halo_moments_cov_profile_nb(k, mass, mass_min, concentration, tab, lim0, inv_spacing, n_nodes, rho_delta,
                                  profile):
     """Numba kernel of halo_moments_cov's stage 3: u(k|M) at every (a, k, M) and at the M_min completion halo (1 at
     k = 0), by the operations of the twin of u_nfw_c (halo._u_nfw_c_nb); the chunks of the plain loop only
     partition the masses, so one pass over them writes the same values. What does not depend on k is formed once:
     the halo radius of each mass, and log(1+c) and the normalization of each (a, mass). The a rows are spread over
-    the threads (accel.prange).
+    the threads (_accel.prange).
 
     Parameters: k [na][nk]; mass [3][nmass]; mass_min; concentration [na][nmass+1]; tab, lim0, inv_spacing,
         n_nodes, the nfw_ table; rho_delta = Delta*rho_crit*Omega_m; profile [na][nk][nmass+1], written.
@@ -233,7 +345,7 @@ def _halo_moments_cov_profile_nb(k, mass, mass_min, concentration, tab, lim0, in
     for node in range(nmass+1):
         m = mass[0, node] if node < nmass else mass_min
         radius[node] = math.pow(3./(4.0*math.pi)*(m/rho_delta), 1./3.)
-    for row in accel.prange(na):
+    for row in _accel.prange(na):
         ln1c = np.empty(nmass+1)
         norm = np.empty(nmass+1)
         for node in range(nmass+1):
@@ -252,7 +364,7 @@ def _halo_moments_cov_profile_nb(k, mass, mass_min, concentration, tab, lim0, in
                 profile[row, index, node] = value
 
 
-@accel.njit
+@_accel.njit
 def _halo_moments_cov_i11_nb(profile, weights, completion, tail_nodes, ntail, tail_nquad, i11):
     """Numba kernel of halo_moments_cov's stage 4a: each I11 sum (one SIMD lane of the plain loop: fused
     multiply-adds over the nodes above the tail, then the tail panels downward, Wynn's extrapolation of the partial
@@ -271,26 +383,26 @@ def _halo_moments_cov_i11_nb(profile, weights, completion, tail_nodes, ntail, ta
             u = profile[row, index]
             total = 0.0
             for node in range(tail_nodes, nmass):
-                total = accel.fma(u[node], weight[node], total)
+                total = _accel.fma(u[node], weight[node], total)
             result = total
             if ntail > 0:
                 partial = np.zeros(11)
                 for panel in range(ntail-1, -1, -1):
                     for node in range(panel*tail_nquad, (panel+1)*tail_nquad):
-                        total = accel.fma(u[node], weight[node], total)
+                        total = _accel.fma(u[node], weight[node], total)
                     partial[ntail-1-panel] = total
                 result = _halo_wynn_cov_nb(partial)
             i11[row, index] = result+completion[row]*u[nmass]
 
 
-@accel.njit_parallel
+@_accel.njit_parallel
 def _halo_moments_cov_pairs_nb(profile, weights, moments):
     """Numba kernel of halo_moments_cov's stage 4b: the five pair moments of each (K, Q) pair of the upper triangle
     (Q >= K, in halo_moments_cov's order: K by K, Q increasing). Each moment is one SIMD lane of the plain loop: the
     products u(K)u(Q), times u(Q), times u(K), squared, each a rounded product, then a fused multiply-add per moment
     and mass node, in increasing mass. For each a the profile is transposed once to (mass, k), and for one K the
     chains of all Q >= K advance together, mass node by mass node, over contiguous memory. The a rows are spread
-    over the threads (accel.prange).
+    over the threads (_accel.prange).
 
     Parameters: profile [na][nk][nmass+1]; weights [5][na][nmass]; moments [5][na][nk(nk+1)/2], written.
     Returns: nothing.
@@ -298,7 +410,7 @@ def _halo_moments_cov_pairs_nb(profile, weights, moments):
     na = profile.shape[0]
     nk = profile.shape[1]
     nmass = weights.shape[2]
-    for row in accel.prange(na):
+    for row in _accel.prange(na):
         turned = np.empty((nmass, nk))
         for index in range(nk):
             for node in range(nmass):
@@ -327,11 +439,11 @@ def _halo_moments_cov_pairs_nb(profile, weights, moments):
                 for j in range(count):
                     uq = line[j]
                     product = uk*uq
-                    s0[j] = accel.fma(product, w1, s0[j])
-                    s1[j] = accel.fma(product, w2, s1[j])
-                    s2[j] = accel.fma(product*uq, w3, s2[j])
-                    s3[j] = accel.fma(product*uk, w3, s3[j])
-                    s4[j] = accel.fma(product*product, w4, s4[j])
+                    s0[j] = _accel.fma(product, w1, s0[j])
+                    s1[j] = _accel.fma(product, w2, s1[j])
+                    s2[j] = _accel.fma(product*uq, w3, s2[j])
+                    s3[j] = _accel.fma(product*uk, w3, s3[j])
+                    s4[j] = _accel.fma(product*product, w4, s4[j])
             for j in range(count):
                 moments[0, row, offset+j] = s0[j]
                 moments[1, row, offset+j] = s1[j]
@@ -341,8 +453,8 @@ def _halo_moments_cov_pairs_nb(profile, weights, moments):
             offset += count
 
 
-# From pycosmolike/legacy/cosmolike/covariances/non_gaussian_cov.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/covariances/non_gaussian_cov.py
+@_accel.njit
 def _halo_response_cov_nb(growth_coefficient, dilation_coefficient, fractional, inputs, output):
     """Numba kernel of halo_response_cov's loop: one SIMD lane of the plain loop per point (fnmadd as
     fma(-dilation, slope, growth), then one fused multiply-add), in its operations and order.
@@ -356,8 +468,8 @@ def _halo_response_cov_nb(growth_coefficient, dilation_coefficient, fractional, 
         i11_squared = inputs[2, point]*inputs[2, point]
         p2h = i11_squared*inputs[0, point]
         phalo = p2h+inputs[3, point]
-        coefficient = accel.fma(-dilation_coefficient, inputs[5, point], growth_coefficient)
-        response = accel.fma(coefficient, p2h, inputs[4, point])
+        coefficient = _accel.fma(-dilation_coefficient, inputs[5, point], growth_coefficient)
+        response = _accel.fma(coefficient, p2h, inputs[4, point])
         if fractional:
             fraction = response/phalo
             response = fraction*inputs[1, point]
@@ -365,7 +477,7 @@ def _halo_response_cov_nb(growth_coefficient, dilation_coefficient, fractional, 
         output[1, point] = response
 
 
-@accel.njit
+@_accel.njit
 def _halo_trispectrum_cov_nb(pk, i11, moments, tree, terms):
     """Numba kernel of halo_trispectrum_cov's loop: one SIMD lane of the plain loop per point, the same products
     and sums in the same order.

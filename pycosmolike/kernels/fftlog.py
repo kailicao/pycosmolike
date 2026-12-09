@@ -1,10 +1,10 @@
 """FFTLog: the non-Limber engines' transforms of the radial kernels, phase 1 (bias, pad, forward FFT, window) and
 phase 2 (the Gamma-function kernel per multipole, the inverse FFTs, the normalization).
 
-Copied from the translation's `cfftlog_ells_p1` and `cfftlog_ells_p2` (the `legacy` branch's
-pycosmolike/legacy/cosmolike/cosmo2D.py, their Numba path) and their kernels, in their operations, without state: the
-FFTW plans of the legacy code hold only the transforms' sizes, so the transforms are NumPy's real FFTs called as the
-legacy `fftw.py` calls them, and the window and the work arrays are built at each call.
+The translation's `cfftlog_ells_p1` and `cfftlog_ells_p2` (of cosmolike/cosmo2D.c, their Numba path) and their
+kernels, in their operations, without state: the FFTW plans of the translation's code hold only the transforms'
+sizes, so the transforms are NumPy's real FFTs called as the translation's `fftw.py` calls them, and the window and
+the work arrays are built at each call.
 
 """
 
@@ -13,7 +13,7 @@ import math
 
 import numpy as np
 
-from pycosmolike.kernels import _accel as accel
+from pycosmolike.kernels import _accel
 
 # The Lanczos coefficients of the Gamma function (g = 7, 9 terms), as cosmo2D.py's `_cfftlog_ells_p2_pfac`.
 PFAC = np.array([0.99999999999980993227684700473478,
@@ -32,7 +32,7 @@ def forward(x: np.array, fx: np.array, Nx: int, cfg: list, toutfwd: np.array, et
     """Phase 1: each active row fx[i][j] biased by x^-nu, zero-padded to N[j][2], forward-transformed (real FFT),
     the top of its spectrum tapered by the c-window; zero coefficients for an inactive slot; the frequencies eta_m.
 
-    Replaces: cosmolike/cosmo2D.c#cfftlog_ells_p1.
+    Corresponds to: cosmolike/cosmo2D.c#cfftlog_ells_p1.
     """
     fb = np.empty((SIZE1, SIZE2, Nmax))
     if active is None:
@@ -79,10 +79,10 @@ def inverse(x: np.array, Nx: int, cfg: list, LMAX: int, y: np.array, Fy: np.arra
     """Phase 2 for the multipoles ks..ke-1: the wavenumbers y[i][k][q] = (k + 1)/x[Nx-1-q], the Gamma-function kernel
     gl, and for each row not converged, Fy[i][j][k] = the inverse transform of toutfwd times the phase and gl,
     normalized by sqrt(pi)/(4 N (k+1)^nu) x^nu (zero for an inactive slot). Returns False, with y written and Fy
-    untouched, when an argument of the Gamma function is not finite (the caller then runs the legacy phase 2, whose
-    plain loop gives cmath's special values).
+    untouched, when an argument of the Gamma function is not finite (the caller then runs the translation's phase 2,
+    whose plain loop gives cmath's special values).
 
-    Replaces: cosmolike/cosmo2D.c#cfftlog_ells_p2 (its Numba path).
+    Corresponds to: cosmolike/cosmo2D.c#cfftlog_ells_p2 (its Numba path).
     """
     kmax = ke if (ke < LMAX) else LMAX
     BLOCK = ke - ks
@@ -139,7 +139,7 @@ def inverse(x: np.array, Nx: int, cfg: list, LMAX: int, y: np.array, Fy: np.arra
     return True
 
 
-@accel.njit
+@_accel.njit
 def _rows_nb(SIZE1, SIZE2, ks, kmax, Nx, done, act, Fy, idx, count):
     """The rows (i, j, k) that `inverse` transforms, written into idx grouped by the component j (count[j] rows each,
     in the order of j): every row i not done, component j, and multipole k = ks..kmax-1 whose slot is active; an
@@ -163,7 +163,7 @@ def _rows_nb(SIZE1, SIZE2, ks, kmax, Nx, done, act, Fy, idx, count):
     return n
 
 
-@accel.njit
+@_accel.njit
 def _x_pow_nu_nb(SIZE2, Nx, x, nus, x_pow_nu):
     """x_pow_nu[j][q] = x[Nx-1-q]^nu_j (x itself where nu_j = 1), as cosmolike/cosmo2D.c#cfftlog_ells_p2 tabulates
     it."""
@@ -185,7 +185,7 @@ def _gl_key(SIZE2, BLOCK, Nmax, ks, ke, nq, deriv, nus, eta_m) -> tuple:
             tuple(np.ascontiguousarray(eta_m[j][:nq[j]], dtype=np.float64).tobytes() for j in range(SIZE2)))
 
 
-@accel.njit
+@_accel.njit
 def _bias_nb(SIZE1, SIZE2, N, Nx, x, fx, nus, act, fb):
     """fb[i][j] = fx[i][j]/x^nu between N[j][0] zeros in front and zeros up to N[j][2], for the active slots (the
     loop of cosmolike/cosmo2D.c#cfftlog_ells_p1, in its operations)."""
@@ -202,8 +202,8 @@ def _bias_nb(SIZE1, SIZE2, N, Nx, x, fx, nus, act, fb):
                 fb[i, j, k] = 0.
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py (_cfftlog_ells_p2_y_nb)
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py (_cfftlog_ells_p2_y_nb)
+@_accel.njit
 def _y_nb(SIZE1, Nx, ks, kmax, x, y):
     """y[i][k][q] = (k + 1)/x[Nx-1-q] for k = ks..kmax-1: the first row by this division, the samples innermost, and
     the other rows as copies of it (the value does not depend on the row)."""
@@ -219,38 +219,38 @@ def _y_nb(SIZE1, Nx, ks, kmax, x, y):
                 y[i, k, q] = y[0, k, q]
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py (_cfftlog_lngamma_part_nb)
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/cosmo2D.py (_cfftlog_lngamma_part_nb)
+@_accel.njit_inline
 def _lngamma_part_nb(a, pfac, clogpi, ln2pio2):
-    """ln Gamma(a) (Lanczos, with the reflection for Re a < 1/2) in the legacy plain loop's complex operations;
+    """ln Gamma(a) (Lanczos, with the reflection for Re a < 1/2) in the translation's plain loop's complex operations;
     (value, False), or (0, True) when an argument of log or sin is not finite. A sine that overflows to infinity is
     kept, as the C library's csin returns it: The value's real part is then minus infinity."""
     if a.real < 0.5:
         tmp = complex(pfac[0], 0.0)
-        for w in range(1, 9): tmp += accel.cdiv_np(complex(pfac[w], 0.0), (-a) + w)
+        for w in range(1, 9): tmp += _accel.cdiv_np(complex(pfac[w], 0.0), (-a) + w)
         t = (-a) + 7.5
         s = math.pi*a
         if not (math.isfinite(s.real) and math.isfinite(s.imag) and math.isfinite(t.real) and math.isfinite(t.imag)
                 and math.isfinite(tmp.real) and math.isfinite(tmp.imag)):
             return 0j, True
-        sn = accel.csin(s)
+        sn = _accel.csin(s)
         if math.isnan(sn.real) or math.isnan(sn.imag):
             return 0j, True
         if math.isinf(sn.real) or math.isinf(sn.imag):  # The sine overflowed: cmath.log's value of an infinity.
             lsn = complex(math.inf, math.atan2(sn.imag, sn.real))
         else:
-            lsn = accel.clog(sn)
-        return clogpi - lsn - (ln2pio2 + ((-a) + 0.5)*accel.clog(t) - t + accel.clog(tmp)), False
+            lsn = _accel.clog(sn)
+        return clogpi - lsn - (ln2pio2 + ((-a) + 0.5)*_accel.clog(t) - t + _accel.clog(tmp)), False
     tmp = complex(pfac[0], 0.0)
-    for w in range(1, 9): tmp += accel.cdiv_np(complex(pfac[w], 0.0), (a-1) + w)
+    for w in range(1, 9): tmp += _accel.cdiv_np(complex(pfac[w], 0.0), (a-1) + w)
     t = (a-1) + 7.5
     if not (math.isfinite(t.real) and math.isfinite(t.imag) and math.isfinite(tmp.real) and math.isfinite(tmp.imag)):
         return 0j, True
-    return ln2pio2 + ((a-1) + 0.5)*accel.clog(t) - t + accel.clog(tmp), False
+    return ln2pio2 + ((a-1) + 0.5)*_accel.clog(t) - t + _accel.clog(tmp), False
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py (_cfftlog_ells_p2_gl_nb)
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py (_cfftlog_ells_p2_gl_nb)
+@_accel.njit
 def _gl_nb(SIZE2, ks, ke, nq, deriv, nus, eta_m, pfac, clogpi, ln2pio2, ln2, gl):
     """The Gamma-function ratio gl[j][k-ks][q] at the block's first two multipoles, then the recurrence, for the
     derivative 0, 1, or 2; False when an argument is not finite."""
@@ -283,25 +283,25 @@ def _gl_nb(SIZE2, ks, ke, nq, deriv, nus, eta_m, pfac, clogpi, ln2pio2, ln2, gl)
                 if not (math.isfinite(e.imag) and (math.isfinite(e.real) or e.real == -math.inf)):
                     return False  # (An exponent of minus infinity, from an overflowed sine, gives a zero below.)
                 if d == 0:
-                    gl[j, k-ks, q] = accel.cexp(e)
+                    gl[j, k-ks, q] = _accel.cexp(e)
                 elif d == 1:
-                    gl[j, k-ks, q] = -(z-1)*accel.cexp(e)
+                    gl[j, k-ks, q] = -(z-1)*_accel.cexp(e)
                 else:
-                    gl[j, k-ks, q] = (z-1)*(z-2)*accel.cexp(e)
+                    gl[j, k-ks, q] = (z-1)*(z-2)*_accel.cexp(e)
         for q in range(0, nq[j]):
             for k in range(ks + 2, ke):
                 z = nu + 1j*eta_m[j, q]
                 if d == 0:
-                    gl[j, k-ks, q] = accel.cdiv_np(gl[j, k-ks-2, q] * (k-2+z), k + 1 - z)
+                    gl[j, k-ks, q] = _accel.cdiv_np(gl[j, k-ks-2, q] * (k-2+z), k + 1 - z)
                 elif d == 1:
-                    gl[j, k-ks, q] = accel.cdiv_np(gl[j, k-ks-2, q] * (k - 3 + z), k + 2 - z)
+                    gl[j, k-ks, q] = _accel.cdiv_np(gl[j, k-ks-2, q] * (k - 3 + z), k + 2 - z)
                 else:
-                    gl[j, k-ks, q] = accel.cdiv_np(gl[j, k-ks-2, q] * (k - 4 + z), k + 3 - z)
+                    gl[j, k-ks, q] = _accel.cdiv_np(gl[j, k-ks-2, q] * (k - 4 + z), k + 3 - z)
     return True
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py (_cfftlog_ells_p2_phase_nb)
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py (_cfftlog_ells_p2_phase_nb)
+@_accel.njit
 def _phase_nb(idx, SIZE2, ks, nq, y, toutfwd, eta_m, gl, base_j, spec):
     """spec[r][q] = conj(toutfwd * phasor * gl) for the listed rows (i, j, k), the phasor by recurrence, refreshed
     exactly every 1024 steps."""
@@ -330,8 +330,8 @@ def _phase_nb(idx, SIZE2, ks, nq, y, toutfwd, eta_m, gl, base_j, spec):
             spec[r, q] = np.conj(val)
 
 
-# From pycosmolike/legacy/cosmolike/cosmo2D.py (_cfftlog_ells_p2_scale_nb)
-@accel.njit
+# From pycosmolike/_translated/cosmolike/cosmo2D.py (_cfftlog_ells_p2_scale_nb)
+@_accel.njit
 def _scale_nb(idx, Nx, nfft, npad, nu, sqrtpi, obs, x_pow_nu, Fy):
     """Fy[i][j][k][q] = (ob[q] prefactor) x^nu[q], ob the inverse transform past the front guard band."""
     for r in range(idx.shape[0]):

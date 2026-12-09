@@ -6,9 +6,9 @@ DataVector : The masked theory vector of a model at its current point.
 
 Notes
 -----
-3x2pt, the layout's blocks: {xi_pm, gamma_t, w} in real space, {C_EE, C_gs, C_gg} in Fourier space. The baryonic
-principal components and the response tables for physical scale cuts (cosmolike/cosmo2D_scuts.c) belong here too,
-and are not in this version.
+3x2pt, the layout's blocks: {xi_pm, gamma_t, w} in real space, {C_EE, C_gs, C_gg} in Fourier space. The response
+tables for physical scale cuts (cosmolike/cosmo2D_scuts.c) belong here too, and are not in this version; the baryonic
+principal components are applied by `Likelihood` (`likelihood.use_baryon_pca`).
 
 """
 
@@ -43,7 +43,7 @@ class DataVector:
     -------
     compute : The vector.
 
-    Replaces: cosmolike/generic_interface.hpp#cosmolike_interface::compute_Mx2pt_N_masked,
+    Corresponds to: cosmolike/generic_interface.hpp#cosmolike_interface::compute_Mx2pt_N_masked,
     cosmolike/generic_interface.hpp#cosmolike_interface::compute_X_N_masked,
     cosmolike/generic_interface.hpp#cosmolike_interface::add_calib_and_set_mask_X_N,
     cosmolike/generic_interface.hpp#cosmolike_interface::compute_add_calib_and_set_mask_Mx2pt_N (3x2pt, P = 1).
@@ -104,7 +104,7 @@ class DataVector:
         """The Fourier-space vector: C_EE (below `lmax_shear`; 0 above it where the mask keeps it, CosmoLike's
         known limitation), C_gs, and C_gg at the bands' centers, with the calibration factors and no point mass.
 
-        Replaces: cosmolike/generic_interface.hpp#cosmolike_interface::compute_X_N_masked (with N = 1),
+        Corresponds to: cosmolike/generic_interface.hpp#cosmolike_interface::compute_X_N_masked (with N = 1),
         cosmolike/generic_interface.hpp#cosmolike_interface::add_calib_and_set_mask_X_N (with N = 1).
         """
         layout, two_point = self.model.layout, self.model.two_point
@@ -146,8 +146,8 @@ class DataVector:
         pair, in the same operations and order, so that each entry is the same double.
 
         """
-        from pycosmolike.survey import redshift as redshift_spline
-        from pycosmolike.cosmology import background as cosmo3D
+        from pycosmolike._translated.cosmolike import redshift_spline
+        from pycosmolike._translated.cosmolike import cosmo3D
         lenses, theta = self.model.lenses, self.model.layout.theta
         out = np.zeros((len(self.model.layout.ggl_pairs), theta.size))
         tt = theta*theta

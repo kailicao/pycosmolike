@@ -16,11 +16,10 @@ covariance : The covariance's spectra, windows, Gaussian terms, operators, non-L
 
 Notes
 -----
-The package's compiled numerics, all of them: the classes and the translation's code in `pycosmolike/_cosmolike/` import
-them from here (the `legacy` branch keeps each kernel beside its plain loop). The decorators and the fused multiply-add
-are `kernels/_accel.py`'s (the options of `numerics/accel.py`), and only the complex functions that follow CPython's
-and NumPy's code are still imported from `numerics/accel.py` (`_accel.py` says why). The allocators are the
-translation's.
+The package's compiled numerics, all of them: the classes and the translation's code in `pycosmolike/_translated/`
+import them from here. The decorators and the fused multiply-add are `kernels/_accel.py`'s, and the complex functions
+that follow CPython's and NumPy's code are `kernels/_complex.py`'s (`_accel.py` says why they are apart); the number of
+threads is set in `support/accel.py`. The allocators are the translation's.
 
 """
 

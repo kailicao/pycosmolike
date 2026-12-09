@@ -1,16 +1,15 @@
 """The tables' reader: the numeric fields of a text table, parsed as the interface's read_table does.
 
-Moved from the translation's modules (`pycosmolike/_cosmolike/`, the module named above each; the `legacy` branch keeps
-them beside their plain loops), in their operations: array-in, array-out functions with no state. The translation's
-modules import them from here.
+The kernels of the translation's modules (`pycosmolike/_translated/`, the module named above each), in their
+operations: array-in, array-out functions with no state. The translation's modules import them from here.
 
 """
 
-from pycosmolike.kernels import _accel as accel
+from pycosmolike.kernels import _accel
 
 
-# From pycosmolike/legacy/cosmolike/generic_interface.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/generic_interface.py
+@_accel.njit
 def _read_table_fields_nb(b):
     """The rows and columns of a table of fields separated by spaces and tabs, lines by newlines, for
     _read_table_fast: (nrows, ncols) when every line that is not empty has the first such line's number of fields,

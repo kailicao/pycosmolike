@@ -9,8 +9,8 @@ Notes
 The layout is fixed before anything is computed, and is read by the two-point functions, the data vector, the
 covariance, and the likelihood. Real space (N = 0 of CosmoLike's templates: angular bins, the blocks {xi_pm,
 gamma_t, w}) or Fourier space (N = 1: band powers, the blocks {C_EE, C_gs, C_gg}), in CosmoLike's order {0, 1, 2};
-the CMB-lensing probes are placed by the design page but not written yet. While the two-point functions run on the
-legacy translation, `Layout` writes its probes, binning, and pair counts into CosmoLike's global structures (`like`,
+the CMB-lensing probes are placed by the design page but not written. While the two-point functions run on the
+translation, `Layout` writes its probes, binning, and pair counts into CosmoLike's global structures (`like`,
 `Ntable`, `tomo`).
 
 """
@@ -21,107 +21,7 @@ import numpy as np
 
 from pycosmolike.config import Config
 from pycosmolike.survey import Survey
-from pycosmolike.numerics.helpers import RandomNumber
-from pycosmolike.constants import MAX_SIZE_ARRAYS, RANGE_MAX, RANGE_MIN
-
-
-# ---------------------------------------------------------------------------------------------------------------------
-# From structs.h and structs.c, the data vector's configuration (likepara, like) and the slots of its probes and
-# Limber choices: moved unchanged from _cosmolike/cosmolike/structs.py, which imports them under their names, so that
-# every structs.<name> is the same object.
-# ---------------------------------------------------------------------------------------------------------------------
-# Slots of like.probe[]: 1 = the probe is part of the data vector. The probe strings of init_probes
-# (generic_interface.cpp) and init_probes_cluster (generic_interface_cluster.cpp) set them; the cluster probes are
-# cluster.probe[] (structs_cluster.h) (C lines 409-423).
-PROBE_SS = 0           # cosmic shear (xi+-, C_ss)
-PROBE_GS = 1           # galaxy-galaxy lensing (gamma_t, C_gs)
-PROBE_GG = 2           # galaxy clustering (w, C_gg)
-PROBE_GK = 3           # galaxy x CMB lensing
-PROBE_KK = 4           # CMB lensing
-PROBE_KS = 5           # CMB lensing x shear
-PROBE_GY = 6           # galaxy x tSZ
-PROBE_SY = 7           # shear x tSZ
-PROBE_KY = 8           # CMB lensing x tSZ
-PROBE_YY = 9           # tSZ
-NPROBES = 10
-
-# Slots of like.adopt_limber[] (C lines 425-428).
-LIMBER_GG = 0          # galaxy clustering
-LIMBER_GS = 1          # galaxy-galaxy lensing
-NLIMBER = 2
-
-
-class likepara:
-    """The data vector's configuration: probes, Fourier binning, Limber choices, and model choices.
-
-    Translates: cosmolike/structs.h#likepara (3ab49b0)
-    """
-
-    def __init__(self) -> None:
-        # Fields (C lines 430-447).
-        self.Ncl: int = 0
-        self.Ncos: int = 0
-        self.Ndata: int = 0
-        self.lrange: np.ndarray = np.zeros(2, dtype=np.int32)  # multipole range [RANGE_MIN, RANGE_MAX] of the Fourier
-        #                                                        bands (like.ell: Ncl log-spaced centers)
-        self.ell: np.ndarray | None = None  # double*
-        self.cosmax: float = 0.0
-        self.Rmin_bias: float = 0.0
-        self.Rmin_shear: float = 0.0
-        self.lmax_shear: int = 0
-        self.bias: int = 0
-        self.probe: np.ndarray = np.zeros(NPROBES, dtype=np.int32)  # 1 = the probe is in the data vector; slots
-        #                                                             PROBE_* (above likepara)
-        self.adopt_limber: np.ndarray = np.zeros(NLIMBER, dtype=np.int32)  # 1 = Limber at every multipole, 0 = the
-        #                                                                    non-Limber low-l path; slots LIMBER_*
-        self.use_ggl_efficiency_zoverlap: int = 0
-
-        # HALO MODEL CHOICES (C lines 448-461).
-        # Question (see the page, structs.h question 1): the comment lists five slots, while bias.c reads slot 5 (bK).
-        self.galaxy_bias_model: np.ndarray = np.zeros(MAX_SIZE_ARRAYS, dtype=np.int32)  # [0] = b1, [1] = b2,
-        #                                                                     [2] = bs2, [3] = b3, [4] = bmag
-        self.halo_model: np.ndarray = np.zeros(MAX_SIZE_ARRAYS, dtype=np.int32)  # [0] = HMF, [1] = BIAS,
-        #                                                       [2] = CONCENTRATION, [3] = HALO PROFILE
-
-
-like = likepara()
-
-
-def reset_like_struct() -> None:
-    """Set `like` to "no data vector": zero bins, no probes, like.ell freed, the default Limber and halo-model choices.
-
-    Translates: cosmolike/structs.c#reset_like_struct (3ab49b0)
-
-    No parameters; returns nothing.
-    """
-    # Bins and ranges; free like.ell (C lines 61-75).
-    like.bias = 0
-    like.Ncl = 0
-    like.Ncos = 0
-    like.Ndata = 0
-    like.lrange[RANGE_MIN] = 0
-    like.lrange[RANGE_MAX] = 0
-    if (like.ell is not None) == 1:
-        # free(like.ell): nothing in Python
-        like.ell = None
-    like.cosmax = 0
-    like.Rmin_bias = 0
-    like.Rmin_shear = 0
-    like.lmax_shear = 0
-
-    # Probes off; Limber choices (C lines 77-82).
-    like.bias = 0
-    for i in range(NPROBES):
-        like.probe[i] = 0
-    like.adopt_limber[LIMBER_GG] = 0
-    like.adopt_limber[LIMBER_GS] = 1
-
-    # halo.c model choices (halo.h macros, all 0): HMF_TINKER_2010, HALO_BIAS_TINKER_2010,
-    # CONCENTRATION_BHATTACHARYA_2013, HALO_PROFILE_NFW - set explicitly so the defaults are deliberate (C lines 83-90).
-    like.halo_model[0] = 0
-    like.halo_model[1] = 0
-    like.halo_model[2] = 0
-    like.halo_model[3] = 0
+from pycosmolike._translated.cosmolike.generic_interface_helpers import RandomNumber
 
 
 class Layout:
@@ -164,7 +64,7 @@ class Layout:
 
     Methods
     -------
-    apply : Write the probes, the binning, and the excluded pairs into the legacy globals.
+    apply : Write the probes, the binning, and the excluded pairs into the translation's globals.
     set_pairs : The pairs of each probe and the blocks, once the survey's samples are known.
     apply_pairs : Write the pair counts into `tomo`.
 
@@ -223,7 +123,7 @@ class Layout:
     def theta_centers(self) -> np.array:
         """The area-weighted center of each log-spaced angular bin, in radians.
 
-        Replaces: cosmolike/generic_interface.cpp#cosmolike_interface::compute_binning_real_space.
+        Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::compute_binning_real_space.
         """
         logvtmin, logvtmax = math.log(self.vt[0]), math.log(self.vt[1])
         logdt = (logvtmax - logvtmin)/self.ntheta
@@ -237,21 +137,21 @@ class Layout:
     def band_centers(self) -> np.array:
         """The log-centered multipole of each band: exp(ln l_min + (i + 1/2) ln(l_max/l_min)/n_cl).
 
-        Replaces: cosmolike/generic_interface.cpp#cosmolike_interface::init_binning_fourier (the band centers).
+        Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_binning_fourier (the band centers).
         """
         logdl = (math.log(self.lrange[1]) - math.log(self.lrange[0]))/float(self.ncl)
         return np.array([math.exp(math.log(self.lrange[0]) + (i + 0.5)*logdl) for i in range(self.ncl)])
 
     def apply(self) -> None:
         """Write the probes (`like.probe`), the binning (`Ntable.Ntheta`, `Ntable.vt`), and the excluded pairs
-        (`tomo.ggl_exclude`) into the legacy globals, each with a new cache key where CosmoLike draws one.
+        (`tomo.ggl_exclude`) into the translation's globals, each with a new cache key where CosmoLike draws one.
 
-        Replaces: cosmolike/generic_interface.cpp#cosmolike_interface::init_probes,
+        Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_probes,
         cosmolike/generic_interface.cpp#cosmolike_interface::init_binning_real_space (or `init_binning_fourier`),
         cosmolike/generic_interface.cpp#cosmolike_interface::init_ggl_exclude.
         """
-        from pycosmolike._cosmolike.cosmolike import structs
-        from pycosmolike.numerics import basics
+        from pycosmolike._translated.cosmolike import structs
+        from pycosmolike._translated.cosmolike import basics
         like, t = structs.like, structs.Ntable
         for name, probe in zip(self.PROBE_NAMES, (structs.PROBE_SS, structs.PROBE_GS, structs.PROBE_GG,
                                                   structs.PROBE_GK, structs.PROBE_KS, structs.PROBE_KK)):
@@ -273,7 +173,7 @@ class Layout:
     def set_pairs(self, survey: Survey) -> None:
         """The pairs of each probe, in CosmoLike's row-major order, and each block's size and offset.
 
-        Replaces: cosmolike/redshift_spline.c#test_zoverlap (the pair maps), cosmolike/redshift_spline.c#ZL,
+        Corresponds to: cosmolike/redshift_spline.c#test_zoverlap (the pair maps), cosmolike/redshift_spline.c#ZL,
         cosmolike/redshift_spline.c#ZS, cosmolike/redshift_spline.c#Z1, cosmolike/redshift_spline.c#Z2,
         cosmolike/generic_interface.cpp#cosmolike_interface::init_ntomo_powerspectra (the counts),
         cosmolike/generic_interface.hpp#cosmolike_interface::compute_data_vector_Mx2pt_N_sizes (3x2pt, the order {0, 1,
@@ -297,13 +197,13 @@ class Layout:
         self.ndata = int(self.sizes.sum())
 
     def apply_pairs(self) -> None:
-        """Write the pair counts into `tomo`, with a new `tomo.random_ggl`, and build the legacy pair maps here.
+        """Write the pair counts into `tomo`, with a new `tomo.random_ggl`, and build the translation's pair maps here.
 
-        Replaces: cosmolike/generic_interface.cpp#cosmolike_interface::init_ntomo_powerspectra.
+        Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_ntomo_powerspectra.
         """
-        from pycosmolike.numerics import log
-        from pycosmolike._cosmolike.cosmolike import structs
-        from pycosmolike.survey import redshift as redshift_spline
+        from pycosmolike._translated.lib import log
+        from pycosmolike._translated.cosmolike import structs
+        from pycosmolike._translated.cosmolike import redshift_spline
         tomo = structs.tomo
         tomo.shear_Npowerspectra = len(self.shear_pairs)
         tomo.random_ggl = RandomNumber.get_instance().get()
@@ -311,5 +211,5 @@ class Layout:
             log.spdlog_info("{}: GGL pair L{:d}-S{:d} is excluded", "Layout.apply_pairs", int(lens), int(source))
         tomo.ggl_Npowerspectra = len(self.ggl_pairs)
         tomo.clustering_Npowerspectra = len(self.clustering_pairs)
-        if len(self.ggl_pairs) > 0:  # The legacy maps, built here, single-threaded.
+        if len(self.ggl_pairs) > 0:  # The translation's maps, built here, single-threaded.
             redshift_spline.N_ggl(redshift_spline.ZL(0), redshift_spline.ZS(0))

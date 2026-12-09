@@ -8,239 +8,22 @@ Notes
 -----
 `Likelihood(data, covariance, layout, mask)` takes its inputs as arrays, as the design page draws it, so that a
 covariance computed from a model (`Covariance`, open question 10 of the design page) can be passed in;
-`Likelihood.from_config(cfg, layout)` reads the three files of today's datasets (data, covariance, mask). The
+`Likelihood.from_config(cfg, layout)` reads the dataset's three files (data, covariance, mask). The
 inverse is that of the masked correlation matrix, rescaled, as cosmolike/generic_interface.cpp does, with its
-checks; on the NPY path (`pycosmolike/npyio.py`, its mode read when the likelihood is made) an inverse computed and
-checked by an earlier setup on the same masked covariance and linear algebra is loaded instead.
+checks; on the NPY path (`pycosmolike/support/npyio.py`, its mode read when the likelihood is made) an inverse computed
+and checked by an earlier setup on the same masked covariance and linear algebra is loaded instead.
 
 """
 
 import numpy as np
 
-from pycosmolike import kernels, npyio
+from pycosmolike import kernels
+from pycosmolike.support import npyio
 from pycosmolike.config import Config
 from pycosmolike.layout import Layout
-from pycosmolike.numerics import log
-from pycosmolike.numerics.helpers import ScopedSerialAlgebra, set_blas_single_threaded
-from pycosmolike._cosmolike.cosmolike import structs
-
-
-# ---------------------------------------------------------------------------
-# Class IP (InterfaceProducts) (header lines 142-314)
-# ---------------------------------------------------------------------------
-# The measurement side of the likelihood: one singleton holding the
-# mask, the measured data vector and the covariance, in two parallel
-# layouts.
-#
-#   full layout - length like.Ndata, the layout of the files and of
-#                 the theory vector; masked entries are kept as zeros
-#                 so probe/bin bookkeeping stays trivial.
-#   sqzd layout - "squeezed": only the mask == 1 entries, compacted in
-#                 order; length ndata_sqzd_ = number of 1s in the
-#                 mask. The layout chi2 and the baryon PCA work in.
-#
-# Member inventory (filled by set_mask -> set_data -> set_inv_cov,
-# in that order):
-#   mask_                = 0/1 keep flag per full-layout entry
-#   ndata_, ndata_sqzd_  = full and squeezed lengths
-#   index_sqzd_          = full index -> sqzd index; -1 when masked
-#   data_masked_         = data vector, full length, zeroed off-mask
-#   cov_masked_, inv_cov_masked_
-#                        = covariance and inverse, full layout, with
-#                          masked rows/columns zeroed (the covariance
-#                          keeps its diagonal so it stays invertible;
-#                          the inverse zeroes the diagonal too)
-#   data_masked_sqzd_, cov_masked_sqzd_, inv_cov_masked_sqzd_
-#                        = the same content compacted to sqzd layout
-#
-# Moving between the layouts:
-#   full -> sqzd : sqzd_theory_data_vector (drops masked entries)
-#   sqzd -> full : expand_theory_data_vector_from_sqzd (zeros them)
-#   full entry i sits at sqzd index index_sqzd_(i) when mask_(i) = 1
-# ---------------------------------------------------------------------------
-_IP_get_instance_instance = None  # static IP instance (header line 187)
-
-
-class IP:
-    """InterfaceProducts: singleton class that holds the mask, the data vector, and the covariance.
-
-    Translates: cosmolike/generic_interface.hpp#cosmolike_interface::IP (3ab49b0)
-
-    Members declared here and defined outside the class: set_mask (a template, below, header lines 1677-1780),
-    set_data, set_inv_cov, get_chi2, expand_theory_data_vector_from_sqzd, and sqzd_theory_data_vector (in
-    generic_interface.cpp, other parts), each attached to the class after its definition. Overloads are numbered in
-    the header's order: the indexed getter first (get_mask), the whole-array one second (get_mask_2). The private
-    constructor and the deleted copy constructor (header lines 312-313) are not enforced: use get_instance().
-    """
-
-    # The private format strings (header lines 182-184).
-    errornset = "{}: {} not set (?ill-defined) prior to this function call"
-    errornv = "{}: idx i={} not supported (min={},max={})"
-
-    @staticmethod
-    def get_instance() -> "IP":
-        # The one instance, created on the first call (header lines 186-189).
-        global _IP_get_instance_instance
-        if _IP_get_instance_instance is None:
-            _IP_get_instance_instance = IP()
-        return _IP_get_instance_instance
-
-    def is_mask_set(self) -> bool:
-        # (header lines 190-192)
-        return self.is_mask_set_
-
-    def is_data_set(self) -> bool:
-        # (header lines 193-195)
-        return self.is_data_set_
-
-    def is_inv_cov_set(self) -> bool:
-        # (header lines 196-198)
-        return self.is_inv_cov_set_
-
-    # void set_data(std::string datavector_filename); (header line 200): defined in generic_interface.cpp.
-    # template <int N, int M> void set_mask(std::string mask_filename, arma::Col<int>::fixed<M> ord); (header lines
-    #   202-203): defined below, IP_set_mask.
-    # void set_inv_cov(std::string covariance_filename); (header line 205): defined in generic_interface.cpp.
-
-    def get_mask(self, ci: int) -> int:
-        """Entry ci of the mask (0 or 1); an index out of range stops the program.
-
-        Translates: cosmolike/generic_interface.hpp#cosmolike_interface::IP::get_mask (3ab49b0)
-        """
-        # The bounds test, then the entry (header lines 207-213).
-        # The test is ci > like.Ndata, so ci = like.Ndata passes (`cosmolike/generic_interface.hpp`, IP::get_mask);
-        # the read then raises, as Armadillo's checked () does.
-        fn = "IP::get_mask"
-        if ci > structs.like.Ndata or ci < 0:
-            log.spdlog_critical(IP.errornv, fn, ci, 0, structs.like.Ndata); raise SystemExit(1)
-        return int(self.mask_[ci])
-
-    def get_dv_masked(self, ci: int) -> float:
-        """Entry ci of the masked data vector (full layout); an index out of range stops the program.
-
-        Translates: cosmolike/generic_interface.hpp#cosmolike_interface::IP::get_dv_masked (3ab49b0)
-        """
-        # (header lines 215-221) ci > like.Ndata, not >= (`cosmolike/generic_interface.hpp`, IP::get_mask).
-        fn = "IP::get_dv_masked"
-        if ci > structs.like.Ndata or ci < 0:
-            log.spdlog_critical(IP.errornv, fn, ci, 0, structs.like.Ndata); raise SystemExit(1)
-        return float(self.data_masked_[ci])
-
-    def get_inv_cov_masked(self, ci: int, cj: int) -> float:
-        """Entry (ci, cj) of the masked inverse covariance (full layout); an index out of range stops the program.
-
-        Translates: cosmolike/generic_interface.hpp#cosmolike_interface::IP::get_inv_cov_masked (3ab49b0)
-        """
-        # (header lines 223-233) ci, cj > like.Ndata, not >= (`cosmolike/generic_interface.hpp`, IP::get_mask).
-        fn = "IP::get_inv_cov_masked"
-        if ci > structs.like.Ndata or ci < 0:
-            log.spdlog_critical(IP.errornv, fn, ci, 0, structs.like.Ndata)
-            raise SystemExit(1)
-        if cj > structs.like.Ndata or cj < 0:
-            log.spdlog_critical(IP.errornv, fn, cj, 0, structs.like.Ndata); raise SystemExit(1)
-        return float(self.inv_cov_masked_[ci, cj])
-
-    def get_index_sqzd(self, ci: int) -> int:
-        """The squeezed index of full entry ci (-1 when masked); an index out of range stops the program.
-
-        Translates: cosmolike/generic_interface.hpp#cosmolike_interface::IP::get_index_sqzd (3ab49b0)
-        """
-        # (header lines 235-241) ci > like.Ndata, not >= (`cosmolike/generic_interface.hpp`, IP::get_mask).
-        fn = "IP::get_index_sqzd"
-        if ci > structs.like.Ndata or ci < 0:
-            log.spdlog_critical(IP.errornv, fn, ci, 0, structs.like.Ndata); raise SystemExit(1)
-        return int(self.index_sqzd_[ci])
-
-    def get_dv_masked_sqzd(self, ci: int) -> float:
-        """Entry ci of the squeezed data vector; an index out of range stops the program.
-
-        Translates: cosmolike/generic_interface.hpp#cosmolike_interface::IP::get_dv_masked_sqzd (3ab49b0)
-        """
-        # (header lines 243-249) Suspected bug (see the page): tested against like.Ndata, not ndata_sqzd_, and with
-        # > rather than >= (`cosmolike/generic_interface.hpp`, IP::get_mask).
-        fn = "IP::get_dv_masked_sqzd"
-        if ci > structs.like.Ndata or ci < 0:
-            log.spdlog_critical(IP.errornv, fn, ci, 0, structs.like.Ndata); raise SystemExit(1)
-        return float(self.data_masked_sqzd_[ci])
-
-    def get_inv_cov_masked_sqzd(self, ci: int, cj: int) -> float:
-        """Entry (ci, cj) of the squeezed inverse covariance; an index out of range stops the program (its message
-        names IP::get_dv_masked_sqzd, as the C++ does).
-
-        Translates: cosmolike/generic_interface.hpp#cosmolike_interface::IP::get_inv_cov_masked_sqzd (3ab49b0)
-        """
-        # (header lines 251-260) Suspected bug (see the page): tested against like.Ndata, not ndata_sqzd_, and with
-        # > rather than >= (`cosmolike/generic_interface.hpp`, IP::get_mask).
-        fn = "IP::get_dv_masked_sqzd"
-        if ci > structs.like.Ndata or ci < 0:
-            log.spdlog_critical(IP.errornv, fn, ci, 0, structs.like.Ndata); raise SystemExit(1)
-        if cj > structs.like.Ndata or cj < 0:
-            log.spdlog_critical(IP.errornv, fn, cj, 0, structs.like.Ndata); raise SystemExit(1)
-        return float(self.inv_cov_masked_sqzd_[ci, cj])
-
-    # arma::Col<double> expand_theory_data_vector_from_sqzd(arma::Col<double>) const; (header line 262),
-    # arma::Col<double> sqzd_theory_data_vector(arma::Col<double>) const; (header line 264), and
-    # double get_chi2(arma::Col<double> datavector) const; (header line 266): defined in generic_interface.cpp.
-
-    def get_ndata(self) -> int:
-        # (header lines 268-270)
-        return self.ndata_
-
-    def get_mask_2(self) -> np.ndarray:
-        """The whole mask, as a copy (the C++ returns by value).
-
-        Translates: cosmolike/generic_interface.hpp#cosmolike_interface::IP::get_mask (2) (3ab49b0)
-        """
-        # (header lines 271-273)
-        return self.mask_.copy()
-
-    def get_dv_masked_2(self) -> np.ndarray:
-        # The masked data vector, a copy (header lines 274-276).
-        return self.data_masked_.copy()
-
-    def get_cov_masked(self) -> np.ndarray:
-        # The masked covariance, a copy (header lines 277-279).
-        return self.cov_masked_.copy()
-
-    def get_inv_cov_masked_2(self) -> np.ndarray:
-        # The masked inverse covariance, a copy (header lines 280-282).
-        return self.inv_cov_masked_.copy()
-
-    def get_ndata_sqzd(self) -> int:
-        # (header lines 283-285)
-        return self.ndata_sqzd_
-
-    def get_dv_masked_sqzd_2(self) -> np.ndarray:
-        # The squeezed data vector, a copy (header lines 286-288).
-        return self.data_masked_sqzd_.copy()
-
-    def get_cov_masked_sqzd(self) -> np.ndarray:
-        # The squeezed covariance, a copy (header lines 289-291).
-        return self.cov_masked_sqzd_.copy()
-
-    def get_inv_cov_masked_sqzd_2(self) -> np.ndarray:
-        # The squeezed inverse covariance, a copy (header lines 292-294).
-        return self.inv_cov_masked_sqzd_.copy()
-
-    def __init__(self) -> None:
-        # The private members, with their in-class initializers; Armadillo's empty objects are empty arrays,
-        # std::string "" (header lines 295-312).
-        self.is_mask_set_: bool = False
-        self.is_data_set_: bool = False
-        self.is_inv_cov_set_: bool = False
-        self.ndata_: int = 0
-        self.ndata_sqzd_: int = 0
-        self.mask_filename_: str = ""
-        self.cov_filename_: str = ""
-        self.data_filename_: str = ""
-        self.mask_: np.ndarray = np.zeros(0, dtype=np.int32)
-        self.data_masked_: np.ndarray = np.zeros(0)
-        self.cov_masked_: np.ndarray = np.zeros((0, 0))
-        self.index_sqzd_: np.ndarray = np.zeros(0, dtype=np.int32)
-        self.inv_cov_masked_: np.ndarray = np.zeros((0, 0))
-        self.data_masked_sqzd_: np.ndarray = np.zeros(0)
-        self.cov_masked_sqzd_: np.ndarray = np.zeros((0, 0))
-        self.inv_cov_masked_sqzd_: np.ndarray = np.zeros((0, 0))
+from pycosmolike._translated.cosmolike.generic_interface_helpers import ScopedSerialAlgebra, set_blas_single_threaded
+from pycosmolike._translated.cosmolike import structs
+from pycosmolike._translated.cosmolike.structs import IP
 
 
 class Likelihood:
@@ -278,13 +61,13 @@ class Likelihood:
 
     Class Methods
     -------------
-    from_config : The likelihood of today's files (the `likelihood` section's data, covariance, and mask, and the
+    from_config : The likelihood of the dataset's files (the `likelihood` section's data, covariance, and mask, and the
         baryonic principal components when switched on).
 
     Methods
     -------
     chi2 : (t - d)^T C^-1 (t - d) over the kept rows.
-    apply : Write the likelihood into the legacy `IP` singleton and `like.Ndata`.
+    apply : Write the likelihood into the translation's `IP` singleton and `like.Ndata`.
     set_baryon_pcs : Keep the baryonic principal components.
     add_baryon_pcs : The theory vector with sum_i Q_i PC_i added to the entries the mask keeps.
     baryon_amplitudes : The amplitudes Q_1 .. Q_npcs from a point's parameters.
@@ -323,8 +106,8 @@ class Likelihood:
 
     @classmethod
     def from_config(cls, cfg: Config, layout: Layout) -> "Likelihood":
-        """The likelihood of today's files: the `likelihood` section's data vector, covariance, and mask, and, with
-        `use_baryon_pca`, the principal components of `baryon_pca_file`.
+        """The likelihood of the dataset's files: the `likelihood` section's data vector, covariance, and mask,
+        and, with `use_baryon_pca`, the principal components of `baryon_pca_file`.
 
         Parameters
         ----------
@@ -335,7 +118,7 @@ class Likelihood:
         -------
         Likelihood
 
-        Replaces: cosmolike/generic_interface.hpp#cosmolike_interface::init_data_Mx2pt_N (3x2pt),
+        Corresponds to: cosmolike/generic_interface.hpp#cosmolike_interface::init_data_Mx2pt_N (3x2pt),
         cosmolike/generic_interface.hpp#cosmolike_interface::IP::set_mask,
         cosmolike/generic_interface.cpp#cosmolike_interface::IP::set_data,
         cosmolike/generic_interface.cpp#cosmolike_interface::IP::set_inv_cov (its reading).
@@ -373,7 +156,7 @@ class Likelihood:
     def set_baryon_pcs(self, pcs: np.array) -> None:
         """Keep the baryonic principal components, one row per entry of the vector and one column per component.
 
-        Replaces: cosmolike/generic_interface.hpp#cosmolike_interface::BaryonScenario::set_pcs.
+        Corresponds to: cosmolike/generic_interface.hpp#cosmolike_interface::BaryonScenario::set_pcs.
         """
         pcs = np.array(pcs, dtype=float)
         if pcs.ndim != 2 or pcs.shape[0] != self.ndata:
@@ -387,7 +170,7 @@ class Likelihood:
         its terms in the C's order (Q_1 PC_1 first), so the sums are the C's bit for bit, though the loop runs over
         the components with the entries inside, where the C's runs over the entries.
 
-        Replaces: cosmolike/generic_interface.cpp#cosmolike_interface::compute_add_baryons_pcs.
+        Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::compute_add_baryons_pcs.
         """
         Q = np.asarray(Q, dtype=float)
         if self.baryon_pcs is None:
@@ -407,7 +190,7 @@ class Likelihood:
         """The sampled amplitudes Q_1 .. Q_npcs from a point's parameters, <prefix>BARYON_Q<i>, 0 where absent (as
         cocoa_roman_real's likelihood reads them).
 
-        Replaces: roman_real/likelihood/_cosmolike_prototype_base.py#_cosmolike_prototype_base.internal_get_datavector
+        Corresponds to: roman_real/likelihood/_cosmolike_prototype_base.py#_cosmolike_prototype_base.internal_get_datavector
         (its amplitudes).
         """
         return [float(params.get(f"{prefix}BARYON_Q{i + 1}", 0)) for i in range(self.BARYON_NPCS)]
@@ -422,7 +205,7 @@ class Likelihood:
         return mask
 
     def _set_mask(self, mask: np.array, name: str) -> None:
-        """Replaces: cosmolike/generic_interface.hpp#cosmolike_interface::IP::set_mask (3x2pt; the mask given)."""
+        """Corresponds to: cosmolike/generic_interface.hpp#cosmolike_interface::IP::set_mask (3x2pt; the mask given)."""
         mask = np.asarray(mask)
         if mask.shape != (self.ndata,):
             raise ValueError(f"likelihood: {name} of shape {mask.shape} for {self.ndata} entries")
@@ -438,10 +221,10 @@ class Likelihood:
     def _invert(self, cov: np.array) -> None:
         """Check and invert the masked covariance (through its correlation matrix).
 
-        Replaces: cosmolike/generic_interface.cpp#cosmolike_interface::IP::set_inv_cov (without the CMB band
+        Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::IP::set_inv_cov (without the CMB band
         powers' Hartlap factor, outside this version's layouts).
         """
-        from pycosmolike import npyio
+        from pycosmolike.support import npyio
         n = self.ndata
         self.cov = cov
 
@@ -485,10 +268,15 @@ class Likelihood:
     @classmethod
     def _fill_cov(cls, table: np.array, ncols: int, mask: np.array, cov: np.array) -> None:
         """The covariance from the file's rows, in their order: entry (j, k), masked off the diagonal, mirrored (the
-        plain loop of `_set_inv_cov_fill_nb`)."""
+        plain loop of `_set_inv_cov_fill_nb`, which falls back on it when an index is out of range; it raises
+        `ValueError` there, where NumPy would wrap a negative index or raise an `IndexError` with no row named)."""
         cols = cls.COV_COLUMNS[ncols]
-        for row in table:
+        n = cov.shape[0]
+        for i, row in enumerate(table):
             j, k = int(row[0]), int(row[1])
+            if not (0 <= j < n and 0 <= k < n):
+                raise ValueError(f"likelihood: the covariance file's row {i} has the index ({j}, {k}), "
+                                 f"outside 0 to {n - 1}")
             cov[j, k] = row[cols[0]] if len(cols) == 1 else row[cols[0]] + row[cols[1]]
             if j != k:
                 cov[j, k] *= mask[j]
@@ -507,7 +295,7 @@ class Likelihood:
         -------
         float
 
-        Replaces: cosmolike/generic_interface.cpp#cosmolike_interface::IP::get_chi2.
+        Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::IP::get_chi2.
         """
         if theory.size != self.ndata:
             raise ValueError(f"Likelihood.chi2: a vector of {theory.size} entries for {self.ndata}")
@@ -518,12 +306,11 @@ class Likelihood:
         return chi2
 
     def apply(self) -> None:
-        """Write the likelihood into `like.Ndata` and the legacy `IP` singleton, for the legacy code that reads them
-        (the bindings, the baryonic principal components).
+        """Write the likelihood into `like.Ndata` and the translation's `IP` singleton, for the translation's code that
+        reads them (the bindings, the baryonic principal components).
 
-        Replaces: cosmolike/generic_interface.hpp#cosmolike_interface::init_data_Mx2pt_N (3x2pt).
+        Corresponds to: cosmolike/generic_interface.hpp#cosmolike_interface::init_data_Mx2pt_N (3x2pt).
         """
-        from pycosmolike._cosmolike.cosmolike import structs
         structs.like.Ndata = self.ndata
         ip = IP.get_instance()
         ip.ndata_, ip.ndata_sqzd_ = self.ndata, self.ndata_sqzd

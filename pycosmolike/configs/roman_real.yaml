@@ -10,6 +10,7 @@ accuracy:
   lmax: 100000                  # real-space sums run over l < lmax
   fpt_internal_boost: 1.0       # internal_accuracyboost
   nonlimber_boost: 1.0          # nonlimber_accuracyboost
+  halo_ia_lmax: 6               # the halo-model alignments: highest multipole of the satellites (2, 4, 6)
 
 survey:
   lens_nz_file: challenge1.nz

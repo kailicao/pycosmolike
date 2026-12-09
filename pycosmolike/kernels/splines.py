@@ -1,9 +1,8 @@
 """Interpolation, spline coefficients, and the lane-ordered sum.
 
-From the translation's Numba kernels (the `legacy` branch's pycosmolike/legacy/cosmolike/, the module named above each),
-in their operations: array-in, array-out functions with no state, the twins each kernel inlines included. The
-translation's modules in `_cosmolike/` import them from here; the `legacy` branch keeps its own copies beside their
-plain loops, the reference.
+The translation's Numba kernels (of the module in `pycosmolike/_translated/` named above each), in their
+operations: array-in, array-out functions with no state, the twins each kernel inlines included. The translation's
+modules import them from here.
 
 """
 
@@ -11,10 +10,10 @@ import math
 
 import numpy as np
 
-from pycosmolike.kernels import _accel as accel
+from pycosmolike.kernels import _accel
 
 
-# From pycosmolike/legacy/cosmolike/basics.py
+# From pycosmolike/_translated/cosmolike/basics.py
 def interpol1d(f: np.ndarray, n: int, a: float, b: float, dx: float, x: float) -> float:
     """Linear interpolation on a uniform grid starting at a with spacing dx, constant beyond both ends.
 
@@ -36,11 +35,11 @@ def interpol1d(f: np.ndarray, n: int, a: float, b: float, dx: float, x: float) -
     return ans
 
 
-_interpol1d_nb = accel.njit_inline(interpol1d)
+_interpol1d_nb = _accel.njit_inline(interpol1d)
 
 
-# From pycosmolike/legacy/cosmolike/basics.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/basics.py
+@_accel.njit
 def _spline_coeffs_uniform_nb(y, n, dx, c, scratch):
     """Numba twin of spline_coeffs_uniform, its scratch passed in: the same Thomas solve, operation by operation."""
     inv_dx2 = 3.0/(dx*dx)
@@ -56,8 +55,8 @@ def _spline_coeffs_uniform_nb(y, n, dx, c, scratch):
         c[i] -= scratch[i]*c[i+1]
 
 
-# From pycosmolike/legacy/cosmolike/basics.py
-@accel.njit_inline
+# From pycosmolike/_translated/cosmolike/basics.py
+@_accel.njit_inline
 def _simd_array_sum_nb(a, n):
     """Numba kernel of simd_array_sum (inlined into a kernel that calls it): lane m of accumulator A sums
     a[8p + m] and of B a[8p + 4 + m] in increasing p, then each accumulator's lanes ((0 + 1) + 2) + 3, A's total
@@ -79,8 +78,8 @@ def _simd_array_sum_nb(a, n):
     return result
 
 
-# From pycosmolike/legacy/cosmolike/basics.py
-@accel.njit
+# From pycosmolike/_translated/cosmolike/basics.py
+@_accel.njit
 def _detect_uniform_segments_nb(x, n, rtol, max_seg, start, length, xmin, inv_dx):
     """Numba kernel of detect_uniform_segments' walk, in its operations. Returns the number of segments, or -1 at
     any of its error conditions (the caller then runs the plain loop, which reports it), the outputs then partly
