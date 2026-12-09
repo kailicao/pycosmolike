@@ -1,6 +1,6 @@
 """Snapshot CosmoLike's global state after the setup and one point through the translation's interface
-(tests/driver.py), or compare two snapshots (such as this branch's against one from the main branch's
-tools/state.py). Needs dc1_real/ and camb_dc1_real_ml.npz in the build folder (tests/driver.py's BUILD).
+(tests/driver.py), or compare two snapshots (such as this branch's against one from the branch `main`'s
+dev/state.py). Needs dc1_real/ and camb_dc1_real_ml.npz in the build folder (tests/driver.py's BUILD).
 
 Usage: python state.py <repo> <out.pkl>
        python state.py compare <a.pkl> <b.pkl>

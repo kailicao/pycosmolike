@@ -1,8 +1,8 @@
 """Covariances against a reference, part by part (gaussian, ssc, cng, total): the largest relative difference over
 the elements above 1e-6 of the matrix's largest, and the median over those elements ("same bytes" where a part is
 identical); and the effect on a chi^2: 200 vectors drawn from N(0, C_ref) (seed 1), the largest |chi2 - chi2_ref|
-under each covariance, with the mean chi^2 beside it. The archives are those tests/oo_cov.py and tests/cov_run.py
-write.
+under each covariance, with the mean chi^2 beside it. The archives are those tests/cov_run.py writes, and
+tests/cov.py on the branch `main`.
 Usage: python cov_compare.py <ref.npz> <other.npz> [other.npz ...]"""
 import sys
 
