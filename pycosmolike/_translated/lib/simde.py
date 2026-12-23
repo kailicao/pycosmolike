@@ -1,6 +1,6 @@
 """SIMDe's x86 intrinsics (SSE2, AVX, AVX2, FMA) as CosmoLike calls them, lane by lane.
 
-Stands for the intrinsics by their C names (README, Conventions: Outside libraries). A simde__m128d (v2d) is a
+Stands for the intrinsics by their C names (docs/conventions.md: Outside libraries). A simde__m128d (v2d) is a
 NumPy array of 2 float64, a simde__m256d (v4d) one of 4, lane 0 first, as the C's memory order; a simde__m128i of
 32-bit integers is an array of 4 int32. Each function returns a new array; a store writes into its array in place,
 and a load reads the first lanes of the array (or view) it is given, as an unaligned load from that address.

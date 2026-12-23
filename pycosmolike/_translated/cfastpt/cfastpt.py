@@ -22,6 +22,7 @@ import numpy as np
 from pycosmolike._translated.lib import fftw
 from pycosmolike._translated.lib import log
 from pycosmolike._translated.cfastpt import utils_complex_cfastpt
+from pycosmolike.kernels.fastpt import _biased_nb, _mode_input_nb, _mode_output_nb, _multiply_nb, _taper_nb
 
 
 # ---------------------------------------------------------------------------
@@ -557,15 +558,13 @@ def J_abJ1J2Jk(x: np.ndarray, fx: np.ndarray, N: int, alpha: np.ndarray, beta: n
     for u in range(n_unique_alpha):
         nu = -2. - unique_alpha[u]
 
-        for i in range(N):
-            # Bias: fb_tmp[i] = f_unbias[i] / x_full[i]^nu,  where nu = -2 - alpha
-            fb_tmp[i] = f_unbias[i] / math.pow(_J_abJ1J2Jk_s_x_full[i], nu)
+        # Bias: fb_tmp[i] = f_unbias[i] / x_full[i]^nu,  where nu = -2 - alpha (a Numba kernel, as the loops below)
+        _biased_nb(f_unbias, _J_abJ1J2Jk_s_x_full, nu, fb_tmp)
 
         fftw.fftw_execute_dft_r2c(_J_abJ1J2Jk_s_plan_r2c, fb_tmp, fft_tmp)  # 2. Forward r2c FFT
 
         # Apply c_window tapering to suppress high-frequency ringing
-        for i in range(_J_abJ1J2Jk_s_Ncut + 1):
-            fft_tmp[halfN-i] *= _J_abJ1J2Jk_s_c_win[i]
+        _taper_nb(_J_abJ1J2Jk_s_c_win, fft_tmp)  # fft_tmp[halfN-i] *= c_win[i], i = 0..Ncut
 
         # Copy the windowed FFT result from the temporary buffer into the
         # fft_alpha storage at the slot for unique alpha index u.
@@ -575,13 +574,11 @@ def J_abJ1J2Jk(x: np.ndarray, fx: np.ndarray, N: int, alpha: np.ndarray, beta: n
     # Same for each unique beta value (fb2 depends only on beta, not alpha or J) (C lines 543-560).
     for u in range(n_unique_beta):
         nu = -2. - unique_beta[u]
-        for i in range(N):
-            fb_tmp[i] = f_unbias[i] / math.pow(_J_abJ1J2Jk_s_x_full[i], nu)
+        _biased_nb(f_unbias, _J_abJ1J2Jk_s_x_full, nu, fb_tmp)
 
         fftw.fftw_execute_dft_r2c(_J_abJ1J2Jk_s_plan_r2c, fb_tmp, fft_tmp)
 
-        for i in range(_J_abJ1J2Jk_s_Ncut + 1):
-            fft_tmp[halfN-i] *= _J_abJ1J2Jk_s_c_win[i]
+        _taper_nb(_J_abJ1J2Jk_s_c_win, fft_tmp)  # fft_tmp[halfN-i] *= c_win[i], i = 0..Ncut
 
         # Copy the windowed FFT result from the temporary buffer into the
         # fft_beta storage at the slot for unique beta index u.
@@ -667,15 +664,11 @@ def J_abJ1J2Jk(x: np.ndarray, fx: np.ndarray, N: int, alpha: np.ndarray, beta: n
         gl2 = _J_abJ1J2Jk_s_gm_eta[J2[i_term]]
 
         # Positive frequencies (indices halfN..N)
-        for i in range(halfN + 1):
-            a[i_term][i+halfN] = out_a[i] * (1.0 / float(N)) * gl1[i]
-            b[i_term][i+halfN] = out_b[i] * (1.0 / float(N)) * gl2[i]
-
+        #   a[i+halfN] = out_a[i] / N * gl1[i], and b from out_b and gl2
         # Negative frequencies (indices 0..halfN-1): conjugate symmetry
         # For real-valued inputs, FFT[-m] = conj(FFT[m]), so a[i] = conj(a[N-i])
-        for i in range(halfN):
-            a[i_term][i] = np.conj(a[i_term][N-i])
-            b[i_term][i] = np.conj(b[i_term][N-i])
+        _mode_input_nb(out_a, gl1, N, a[i_term])
+        _mode_input_nb(out_b, gl2, N, b[i_term])
 
         # Indices N+1..Ntotal-1 were pre-zero-padded at allocation time.
 
@@ -694,11 +687,9 @@ def J_abJ1J2Jk(x: np.ndarray, fx: np.ndarray, N: int, alpha: np.ndarray, beta: n
         # ------------------------------------------------------------------------
         fftw.fftw_execute_dft(_J_abJ1J2Jk_s_plan_pa, a[i_term], a1[i_term])  # FFT(a) -> a1
         fftw.fftw_execute_dft(_J_abJ1J2Jk_s_plan_pb, b[i_term], b1[i_term])  # FFT(b) -> b1
-        for i in range(_J_abJ1J2Jk_s_Ntotal):
-            a1[i_term][i] *= b1[i_term][i]                                    # a1 *= b1
+        _multiply_nb(a1[i_term][:_J_abJ1J2Jk_s_Ntotal], b1[i_term])           # a1 *= b1
         fftw.fftw_execute_dft(_J_abJ1J2Jk_s_plan_pc, a1[i_term], cv[i_term])  # IFFT(a1) -> cv
-        for i in range(_J_abJ1J2Jk_s_Ntotal):
-            cv[i_term][i] *= (1.0 / float(_J_abJ1J2Jk_s_Ntotal))              # normalize IFFT
+        # The normalization of the IFFT, cv *= 1/Ntotal, is in Step 5's kernel.
 
         # ------------------------------------------------------------------------
         # Step 5: Multiply by conj(g_m(Jk)) and zero-pad for c2r FFT
@@ -725,10 +716,9 @@ def J_abJ1J2Jk(x: np.ndarray, fx: np.ndarray, N: int, alpha: np.ndarray, beta: n
         # indices in Step 7 regardless of the padded size.
         # (C lines 699-731; the zeroing loop never runs, since s_c2r_size is 2N.)
         # ------------------------------------------------------------------------
-        cv[i_term][N] = cv[i_term][N].real  # Hermitian midpoint must be real
+        # out_vary[i] = C_h * conj(g_m(Jk)), with cv[N], the Hermitian midpoint, made real
         fz = _J_abJ1J2Jk_s_gm_tau[Jk[i_term]]
-        for i in range(N + 1):
-            out_vary[i_term][i] = cv[i_term][i+N] * np.conj(fz[i])  # C_h * conj(g_m(Jk))
+        _mode_output_nb(cv[i_term], fz, N, _J_abJ1J2Jk_s_Ntotal, out_vary[i_term])
         # Zero-pad for FFT-friendly c2r transform size
         for i in range(N+1, _J_abJ1J2Jk_s_c2r_size//2 + 1):
             out_vary[i_term][i] = 0.0
@@ -761,8 +751,8 @@ def J_abJ1J2Jk(x: np.ndarray, fx: np.ndarray, N: int, alpha: np.ndarray, beta: n
         # the log-spaced convolution variable back to the physical power spectrum.
         # (C lines 743-761.)
         # ------------------------------------------------------------------------
-        for i in range(N_original):
-            Fy[i_term][i] = out_ifft[i_term][2*(i+N_pad+N_extrap_low)]*pi_factor/x[i]
+        first = 2*(N_pad+N_extrap_low)
+        Fy[i_term][:N_original] = out_ifft[i_term][first:first+2*N_original:2]*pi_factor/x[:N_original]
 
     # CLEANUP: only the per-call alpha/beta FFT storage.
     # Everything else persists in static variables for the next call.

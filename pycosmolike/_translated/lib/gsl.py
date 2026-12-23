@@ -3,7 +3,7 @@ spline, Akima, Steffen) and splines, bilinear two-dimensional interpolation, fix
 the Cholesky decomposition and inverse of a matrix, the special functions used (Si, Ci, Gamma, the incomplete Gamma,
 erf, log Gamma of a complex argument, Legendre polynomials and their derivatives), and the error codes and messages.
 
-Stands for GSL's C interface, by its C names, so that each translated line reads like the C's (README, Conventions:
+Stands for GSL's C interface, by its C names, so that each translated line reads like the C's (docs/conventions.md:
 Outside libraries). A function that writes through a pointer returns what it writes after its status, and still takes
 the pointer's argument (`status, y = gsl.gsl_interp_eval_e(interp, xa, ya, x, acc, y)`); one that writes into an
 array fills it in place and returns the status. Structures are classes with the C's fields (`gsl_function` with

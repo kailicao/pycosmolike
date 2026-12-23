@@ -43,6 +43,7 @@ class DataVector:
     -------
     compute : The vector.
 
+    Explained in: pycosmolike/datavector.py#DataVector.
     Corresponds to: cosmolike/generic_interface.hpp#cosmolike_interface::compute_Mx2pt_N_masked,
     cosmolike/generic_interface.hpp#cosmolike_interface::compute_X_N_masked,
     cosmolike/generic_interface.hpp#cosmolike_interface::add_calib_and_set_mask_X_N,
@@ -102,33 +103,42 @@ class DataVector:
 
     def _compute_fourier(self) -> np.array:
         """The Fourier-space vector: C_EE (below `lmax_shear`; 0 above it where the mask keeps it, CosmoLike's
-        known limitation), C_gs, and C_gg at the bands' centers, with the calibration factors and no point mass.
+        known limitation), C_gs, and C_gg at the bands' centers, with the calibration factors and no point mass. With
+        `layout.fourier_bands` "averages", each band's spectra are the (2l + 1)-weighted average over its integer
+        multipoles (`Layout.band_weights`, the covariance's band operator), a band's C_EE still 0 where its center is
+        at or above `lmax_shear`.
 
+        Explained in: pycosmolike/datavector.py#DataVector.
         Corresponds to: cosmolike/generic_interface.hpp#cosmolike_interface::compute_X_N_masked (with N = 1),
         cosmolike/generic_interface.hpp#cosmolike_interface::add_calib_and_set_mask_X_N (with N = 1).
         """
         layout, two_point = self.model.layout, self.model.two_point
         nl, ell = layout.nbins, layout.ell
+        if layout.fourier_bands == "averages":  # The spectra at every integer multipole, then each band's average.
+            ell, weights = layout.band_weights()
+            average = lambda c: c @ weights.T  # noqa: E731
+        else:
+            average = lambda c: c  # noqa: E731
         dv = np.zeros(layout.ndata)
         mask = self.mask.astype(bool)
         m = self.model.sources.m
         if layout.flags["ss"]:
             s, n = int(layout.starts[0]), len(layout.shear_pairs)
-            EE, _ = two_point.C_ss_ells(ell, n)
+            EE = average(two_point.C_ss_ells(ell, n)[0])
             k = mask[s:s + n*nl].reshape(n, nl)
             z1, z2 = layout.shear_pairs[:, 0], layout.shear_pairs[:, 1]
             fac = ((1.0 + m[z1])*(1.0 + m[z2]))[:, None]
-            below = (ell < layout.lmax_shear)[None, :]
+            below = (layout.ell < layout.lmax_shear)[None, :]
             dv[s:s + n*nl] = np.where(k, np.where(below, EE, 0.0)*fac, 0.0).ravel()
         if layout.flags["gs"]:
             s, n = int(layout.starts[1]), len(layout.ggl_pairs)
-            out = two_point.C_gs_ells(ell, n)
+            out = average(two_point.C_gs_ells(ell, n))
             k = mask[s:s + n*nl].reshape(n, nl)
             zs = layout.ggl_pairs[:, 1]
             dv[s:s + n*nl] = np.where(k, out*(1.0 + m[zs])[:, None], 0.0).ravel()
         if layout.flags["gg"]:
             s, n = int(layout.starts[2]), len(layout.clustering_pairs)
-            out = two_point.C_gg_ells(ell, n)
+            out = average(two_point.C_gg_ells(ell, n))
             k = mask[s:s + n*nl].reshape(n, nl)
             dv[s:s + n*nl] = np.where(k, out, 0.0).ravel()
         return dv

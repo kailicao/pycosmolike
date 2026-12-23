@@ -16,7 +16,7 @@ import math
 
 import numpy as np
 
-from pycosmolike.support import accel
+from pycosmolike.support import accel, deflection
 from pycosmolike._translated.lib import gsl, log
 from pycosmolike._translated.cosmolike import structs
 from pycosmolike._translated.cosmolike import basics
@@ -28,6 +28,7 @@ from pycosmolike._translated.cosmolike import cosmo3D
 from pycosmolike.kernels.covariance import (_fill_radial_cov_nb, _lensing_efficiency_cov_density_nb,
                                             _lensing_efficiency_cov_nb, _limber_spectra_cov_power_nb,
                                             _limber_spectra_cov_sum_nb, _limber_spectra_cov_windows_nb,
+                                            _limber_spectra_cov_windows_rsd_nb,
                                             _tree_averages_logk_cov_nb)
 
 
@@ -373,6 +374,16 @@ def tree_averages_logk_cov(npair: int, nangle: int, k: list | np.ndarray, pk: li
 # is preserved. Each worker owns one field. No core table is changed.
 # (C lines 460-499)
 # ---------------------------------------------------------------------------
+# The C asks n(z=0) == 0 exactly. A lens bin's photo-z stretch reads the spline of its n(z) inside the table there,
+# where the empty tail is rounding (-3e-42), so a density this far below the bin's largest counts as 0.
+ZERO_DENSITY = 1.e-15
+# What the efficiency does with a catalog whose n(z) is not empty at z = 0 (a photo-z shift that moves it there):
+# "refuse", as the C, or "keep" (not in the C; the covariance's choice `nz_at_zero`). Kept, g is finite: a galaxy at
+# chi' -> 0 has no foreground, and chi B(chi) -> 0 as chi ln(1/chi). The last interval's B misses its end value, an
+# error of the order of n(0) times one step of a.
+NZ_AT_ZERO = "refuse"
+
+
 def lensing_efficiency_cov(amin: float, nwindow: int, nlens: int, nfield: int) -> np.ndarray:
     """The cumulative lensing efficiency g = A - chi B of every catalog on nwindow uniform-a points from amin to 1
     (static in C).
@@ -398,12 +409,13 @@ def lensing_efficiency_cov(amin: float, nwindow: int, nlens: int, nfield: int) -
         _lensing_efficiency_cov_density_nb(amin, da, nlens, cosmo3D.chi_args(), lens_args, source_args,
                                            distance, density)
         for field in range(nfield):
-            if density[field, nwindow-1] != 0.0:
+            if NZ_AT_ZERO != "keep" and abs(density[field, nwindow-1]) > ZERO_DENSITY*np.max(np.abs(density[field])):
                 log.log_fatal("lensing_efficiency_cov needs n(z=0)=0; field %d "
                               "has density %g", field, density[field, nwindow-1])
                 raise SystemExit(1)
         efficiency = basics.malloc2d(nfield, nwindow)
         _lensing_efficiency_cov_nb(distance, density, da, np.asarray(efficiency))
+        deflection.apply(efficiency, amin, 1.0)  # Not in the C: Sigma(a), nothing in general relativity.
         return efficiency
 
     # geometry[0][node] and geometry[1][node] hold a and chi(a) on the
@@ -436,11 +448,13 @@ def lensing_efficiency_cov(amin: float, nwindow: int, nlens: int, nfield: int) -
                 density[field, node] = redshift_spline.nz_lens_photoz(z, field)/(a*a)
             else:
                 density[field, node] = redshift_spline.nz_source_photoz(z, field-nlens)/(a*a)
-            if node == nwindow-1 and density[field, node] != 0.0:
+            if (node == nwindow-1 and NZ_AT_ZERO != "keep"
+                    and abs(density[field, node]) > ZERO_DENSITY*np.max(np.abs(density[field]))):
                 log.log_fatal("lensing_efficiency_cov needs n(z=0)=0; field %d "
                               "has density %g", field, density[field, node])
                 raise SystemExit(1)
     _lensing_efficiency_cov_nb(np.asarray(geometry[1]), density, da, np.asarray(efficiency))
+    deflection.apply(efficiency, amin, 1.0)
     geometry = None
     return efficiency
 
@@ -1106,10 +1120,11 @@ def limber_spectra_cov(radial: radial_cov, nell: int, ell: np.ndarray, linear: i
     # next loop reuses its results across every catalog pairing.
     # (C lines 1272-1281)
     # OpenMP: parallel for over node, schedule(static) (C line 1282)
-    power_args = None
     ell_half = np.asarray(ell[:nell], dtype=np.float64)+0.5
-    if not include_rsd:
-        power_args = cosmo3D.p_at_a_args(bool(linear) or cosmo3D.pdelta_dispatch() == 3)
+    power_args = cosmo3D.p_at_a_args(bool(linear) or cosmo3D.pdelta_dispatch() == 3)
+    nz_args = redshift_spline.nz_lens_photoz_args() if include_rsd and power_args is not None else None
+    if include_rsd and nz_args is None:  # the Akima n(z) path has no twin: the plain loop
+        power_args = None
     if power_args is not None:
         # The Numba kernel of the node loop below (accel.py): the power and the radial measure of every node. For
         # linear == 2 the read is at a = 1, times the node's growth squared, formed here as the loop forms it.
@@ -1119,7 +1134,14 @@ def limber_spectra_cov(radial: radial_cov, nell: int, ell: np.ndarray, linear: i
                 growth[node] = cosmo3D.growfac(radial.geometry[0][node])
         _limber_spectra_cov_power_nb(nell, ell_half, radial.geometry, linear == 2, growth, power_args,
                                      accel.threads(), power)
-    else:
+        # With RSD, the windows' Numba kernel (accel.py); on an argument out of range, the plain loop below, which
+        # reports it.
+        if include_rsd and not _limber_spectra_cov_windows_rsd_nb(
+                np.asarray(ell[:nell], dtype=np.float64), np.asarray(radial.window), np.asarray(radial.geometry),
+                radial.nlens, structs.redshift.clustering_nbin, chi_max, cosmo3D.a_chi_args(), nz_args,
+                cosmo3D.chi_args(), cosmo3D.f_growth_args(), accel.threads(), window):
+            power_args = None
+    if power_args is None:
         for node in range(nnode):
             # (C lines 1284-1285)
             a = radial.geometry[0][node]

@@ -24,7 +24,7 @@ t0 = time.perf_counter()  # the setup's time includes the package's import
 from pycosmolike.config import Config  # noqa: E402
 from pycosmolike.likelihood import Likelihood  # noqa: E402
 from pycosmolike.model import Model  # noqa: E402
-cfg = Config.from_dataset(FOLDER, "dc1.dataset", layout={"ggl_exclude": [[7, 0], [7, 1]]},
+cfg = Config.from_dataset(FOLDER, "dc1.dataset", layout={"ggl_exclude": [[7, 0], [7, 1]], "fourier_bands": "centers"},
                           twopoint={"adopt_limber_gs": lgs, "adopt_limber_gg": lgg})
 model = Model.from_config(cfg)
 like = Likelihood.from_config(cfg, model.layout)

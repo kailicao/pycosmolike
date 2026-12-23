@@ -44,7 +44,7 @@ class HaloModel:
 
     # Documentation only: the translation's code holds these values, and changing them here changes nothing.
     DELTA_C = 1.686  # The linear collapse threshold delta_c (cosmolike/halo.c, delta_c).
-    DELTA = 200.0  # The halo overdensity Delta (cosmolike/halo.c's comment).
+    DELTA = 200.0  # The halo overdensity, times the mean matter density, not the critical (cosmolike/halo.c's comment).
 
     def __init__(self, cfg: Config, mass_function: int = 0, halo_bias: int = 0, concentration: int = 0,
                  profile: int = 0) -> None:

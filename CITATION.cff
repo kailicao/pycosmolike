@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below, and cite CosmoLike (Krause & Eifler 2017) and the papers its README credits."
+title: "pycosmolike: CosmoLike in Python"
+type: software
+authors:
+  - family-names: Cao
+    given-names: Kaili
+version: 0.0.1
+license: MIT
+repository-code: "https://github.com/kailicao/pycosmolike"
+abstract: "Classes covering the Roman data challenge DC1's data vectors, covariance, and Fisher forecasts, translated from CosmoLike's C (cocoa-cosmolike-core and cocoa_roman_real). Under development; it contains unvetted AI-generated code, and CosmoLike's developers have not vetted it."
+references:
+  - type: article
+    authors:
+      - family-names: Krause
+        given-names: Elisabeth
+      - family-names: Eifler
+        given-names: Tim
+    title: "CosmoLike – cosmological likelihood analyses for photometric galaxy surveys"
+    journal: "Monthly Notices of the Royal Astronomical Society"
+    year: 2017
+    volume: 470
+    start: 2100
+    end: 2112
+    identifiers:
+      - type: other
+        value: "arXiv:1601.05779"

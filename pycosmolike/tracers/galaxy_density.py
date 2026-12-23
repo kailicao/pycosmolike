@@ -27,6 +27,8 @@ class GalaxyDensity(Tracer):
         The redshift-evolution model of each bias parameter, [b1, b2, bs2, b3, bmag, bK] (cosmolike/bias.c).
     include_HOD_GX : int
         1: the halo-model (HOD) galaxy power instead of the perturbative bias.
+    include_RSD_GG : int
+        1 (CosmoLike's fixed value): the linear redshift-space distortions in galaxy clustering; 0: none.
     hod : np.array, shape: `(MAX_SIZE_ARRAYS, 6)`, dtype: ``float``
         With `include_HOD_GX` 1, the HOD of each bin, {lg M_min, sigma_lgM, lg M_1, lg M_0, alpha, f_c} (masses in
         M_sun/h; copied to `nuisance.hod`).
@@ -55,6 +57,7 @@ class GalaxyDensity(Tracer):
 
     G_OVER_C2 = 1.6e-23  # G/c^2 of the point mass, in CosmoLike's units (cosmolike/generic_interface.cpp).
     PM_UNIT = 1.e+13  # The point-mass amplitude's unit.
+    STRETCH_PARAM = "STRETCH_L"  # `<prefix>STRETCH_L<i>`, the photo-z stretch of lens bin i.
     # The HOD parameters `<prefix><name><i>` of lens bin i, in the order of `nuisance.hod[i - 1][0..5]`, then gc.
     HOD_PARAMS = ("HOD_LGMMIN_", "HOD_SIGMA_LGM_", "HOD_LGM1_", "HOD_LGM0_", "HOD_ALPHA_", "HOD_FC_")
     HOD_GC_PARAM = "HOD_GC_"
@@ -69,14 +72,20 @@ class GalaxyDensity(Tracer):
             raise ValueError(f"tracers.include_HOD_GX: {t.include_HOD_GX} (expected 0 or 1)")
         self.bias_model = [int(b) for b in t.bias_model]
         self.include_HOD_GX = int(t.include_HOD_GX)
+        if t.include_RSD_GG not in (0, 1):
+            raise ValueError(f"tracers.include_RSD_GG: {t.include_RSD_GG} (expected 0 or 1)")
+        self.include_RSD_GG = int(t.include_RSD_GG)
         self.pm = np.zeros(self.nbin)
         n = Sample.MAX_BINS  # The nuisance's defaults (cosmolike/structs.c, reset_nuisance_struct).
         self.gb, self.dz, self.stretch = np.zeros((n, n)), np.zeros(n), np.ones(n)
         self.hod, self.gc = np.zeros((n, len(self.HOD_PARAMS))), np.zeros(n)
 
     def apply_switches(self) -> None:
-        """The HOD switch (`cosmo2D`'s include_HOD_GX); a flip draws a new `nuisance.random_galaxy_bias`.
+        """The HOD switch (`cosmo2D`'s include_HOD_GX) and the RSD switch (`cosmo2D`'s include_RSD_GG, a constant in
+        the C); a flip of either draws a new `nuisance.random_galaxy_bias`, so that the clustering tables are
+        recomputed.
 
+        Explained in: pycosmolike/tracers/galaxy_density.py#GalaxyDensity.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_include_HOD_GX.
         """
         from pycosmolike._translated.cosmolike import structs
@@ -84,9 +93,13 @@ class GalaxyDensity(Tracer):
         if cosmo2D.get_include_HOD_GX() != self.include_HOD_GX:
             cosmo2D.set_include_HOD_GX(self.include_HOD_GX)
             structs.nuisance.random_galaxy_bias = self._new_key()
+        if cosmo2D.include_RSD_GG != self.include_RSD_GG:
+            cosmo2D.include_RSD_GG = self.include_RSD_GG
+            structs.nuisance.random_galaxy_bias = self._new_key()
 
     def apply_models(self) -> None:
-        """Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_bias."""
+        """Explained in: pycosmolike/tracers/galaxy_density.py#GalaxyDensity.
+        Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_bias."""
         from pycosmolike._translated.cosmolike import structs
         for i, b in enumerate(self.bias_model):
             structs.like.galaxy_bias_model[i] = b
@@ -95,6 +108,7 @@ class GalaxyDensity(Tracer):
         """With `include_HOD_GX` 1, raise a `ValueError` naming the HOD parameters the point lacks, or a galaxy
         concentration factor that is not positive (the halo model's spectra stop on it); nothing otherwise.
 
+        Explained in: pycosmolike/tracers/galaxy_density.py#GalaxyDensity.
         Corresponds to: cosmolike/halo_wrapper.cpp#cosmolike_interface::set_nuisance_hod_cpp (its inputs),
         cosmolike/halo.c#p_gm (its check of gc).
         """
@@ -112,7 +126,8 @@ class GalaxyDensity(Tracer):
                                  "> 0)")
 
     def update(self, params: dict, force: bool = False) -> None:
-        """Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::set_nuisance_bias_fastpt (linear,
+        """Explained in: pycosmolike/tracers/galaxy_density.py#GalaxyDensity.
+        Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::set_nuisance_bias_fastpt (linear,
         nonlinear, magnification, nonlocal),
         cosmolike/generic_interface.cpp#cosmolike_interface::set_nuisance_clustering_photoz,
         cosmolike/generic_interface.hpp#cosmolike_interface::PointMass::set_pm_vector,
@@ -121,7 +136,8 @@ class GalaxyDensity(Tracer):
         Each value is kept where it changed less than fdiff's tolerance.
 
         The lens photo-z shifts are the parameters named by `tracers.lens_photoz_param` (the challenge's yaml: the
-        sources', DZ_S).
+        sources', DZ_S), and the stretches of each bin's n(z) about its fiducial mean, `<prefix>STRETCH_L<i>` (1 by
+        default; CosmoLike has the parameter in its core, with no setter in the Roman module).
         """
         from pycosmolike._translated.cosmolike import structs
         n, nu = self.nbin, structs.nuisance
@@ -162,8 +178,13 @@ class GalaxyDensity(Tracer):
         dz = self._params(params, self.cfg.tracers.lens_photoz_param, 0.0)
         mask = self._mask(force, self.dz[:n], dz)
         self.dz[:n][mask] = dz[mask]
+        stretch = self._params(params, self.STRETCH_PARAM, 1.0)
+        if not np.all(stretch > 0.0):
+            raise ValueError(f"{self.STRETCH_PARAM}<i>: the lens n(z)'s stretch must be positive, not {stretch}")
+        wider = self._mask(force, self.stretch[:n], stretch)
+        self.stretch[:n][wider] = stretch[wider]
         nu.photoz[1, 0, :n], nu.photoz[1, 1, :n] = self.dz[:n], self.stretch[:n]
-        if force or mask.any():
+        if force or mask.any() or wider.any():
             nu.random_photoz_clustering = self._new_key()
 
         self.pm = self._params(params, "PM", 0.0)
@@ -174,7 +195,9 @@ class GalaxyDensity(Tracer):
         [6][bins] and b1's model; None for models the twins do not cover (b1 other than per bin or a power law, bmag
         other than per bin).
 
-        Corresponds to: cosmolike/bias.c (the translation's bias_args; from the tracer's own models).
+        Explained in: pycosmolike/tracers/galaxy_density.py#GalaxyDensity.
+        Corresponds to: cosmolike/bias.c#gb1, cosmolike/bias.c#gbmag (the translation's bias_args; from the tracer's own
+        models).
         """
         from pycosmolike._translated.cosmolike import bias
         if self.bias_model[0] not in (bias.B1_PER_BIN, bias.B1_POWER_LAW) or self.bias_model[4] != bias.BMAG_PER_BIN:
@@ -185,6 +208,7 @@ class GalaxyDensity(Tracer):
         """The far edge in z of the shifted and stretched support: max(zall_max, max_i over bins moved outward of
         zmean_i + stretch_i (zall_max - zmean_i) + shift_i).
 
+        Explained in: pycosmolike/tracers/galaxy_density.py#GalaxyDensity.
         Corresponds to: cosmolike/redshift_spline.c#zmax_lens_photoz.
         """
         zmax_all = self.sample.zall[1]
@@ -200,8 +224,9 @@ class GalaxyDensity(Tracer):
         """The arguments of the n(z) twin (`kernels.tracers._nz_lens_photoz_nb`): the interpolant, the photo-z shifts
         and stretches, and the fiducial means; None on the Akima path.
 
-        Corresponds to: cosmolike/redshift_spline.c (the translation's nz_lens_photoz_args; the interpolant the tracer's
-        own).
+        Explained in: pycosmolike/tracers/galaxy_density.py#GalaxyDensity.
+        Corresponds to: cosmolike/redshift_spline.c#nz_lens_photoz (the translation's nz_lens_photoz_args; the
+        interpolant the tracer's own).
         """
         nz = self._nz_fine()
         if nz is None:
@@ -215,6 +240,7 @@ class GalaxyDensity(Tracer):
         """The arguments of the magnification's lensing efficiency twin (`kernels.tracers._g_lens_nb`), its table kept
         by the cosmology's version and the photo-z shifts and stretches.
 
+        Explained in: pycosmolike/tracers/galaxy_density.py#GalaxyDensity.
         Corresponds to: cosmolike/redshift_spline.c#g_lens (its table; by the translation's kernel `_g_lens_table_nb`).
         """
         photoz = tuple(self.dz[:self.nbin]) + tuple(self.stretch[:self.nbin])
@@ -224,7 +250,9 @@ class GalaxyDensity(Tracer):
         """The arguments of the lens windows' twins (`_limber_lens_weights_nb`): Omega_m, the n(z) interpolant with
         its photo-z, the magnification efficiency's table, and the bias; None outside the twins' cover.
 
-        Corresponds to: cosmolike/cosmo2D.c (the translation's limber_lens_weights_numba; the n(z) and the efficiency
+        Explained in: pycosmolike/tracers/galaxy_density.py#GalaxyDensity.
+        Corresponds to: cosmolike/radial_weights.c#W_gal, cosmolike/radial_weights.c#W_mag (the translation's
+        limber_lens_weights_numba; the n(z) and the efficiency
         the tracer's own).
         """
         nz_args, b_args = self.nz_args(), self.bias_args()
@@ -251,6 +279,7 @@ class GalaxyDensity(Tracer):
         magnification, the source sample's near edge 1/(1 + max(zall[0], LIMBER_Z_FLOOR)), zall[0] the lower end of
         the source sample's table.
 
+        Explained in: pycosmolike/tracers/galaxy_density.py#GalaxyDensity.
         Corresponds to: cosmolike/redshift_spline.c#amin_lens, cosmolike/redshift_spline.c#amax_lens,
         cosmolike/cosmo2D.c#amax_lens_nz.
         """
@@ -275,6 +304,7 @@ class GalaxyDensity(Tracer):
         magnification reaching in front of the padded n(z) support, two split at its near edge a_nz (the n(z) panel
         first, then the foreground), each to take a full rule; one panel under `cosmolike_version` "dc1".
 
+        Explained in: pycosmolike/tracers/galaxy_density.py#GalaxyDensity.
         Corresponds to: cosmolike/cosmo2D.c#create_cosmo_nodes_lens (the range and the split; the bounds of
         cosmolike/redshift_spline.c#amin_lens, #amax_lens, and cosmolike/cosmo2D.c#amax_lens_nz; the nodes are
         `Cosmology.nodes_panels`).
@@ -292,6 +322,7 @@ class GalaxyDensity(Tracer):
         """The point-mass term of gamma_t for lens bin zl, source bin zs, at angle theta (radians):
         4 pi (G/c^2) PM 1e13 g(a_l, zs) / (theta^2 chi_l a_l^3), at the lens bin's mean redshift.
 
+        Explained in: pycosmolike/tracers/galaxy_density.py#GalaxyDensity.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::PointMass::get_pm.
         """
         from pycosmolike._translated.cosmolike import redshift_spline
@@ -315,8 +346,9 @@ class GalaxyDensity(Tracer):
 
     @staticmethod
     def W_RSD(l: float, a0: float, a1: float, ni: int) -> float:
-        """The RSD window of lens bin ni (the callers pass l = ell + 1/2: cosmolike/radial_weights.c, suspected
-        bug of kind (a), reproduced)."""
+        """The RSD window of lens bin ni. The callers pass l = ell + 1/2, where the prefactors of Fang et al. (2020a,
+        Eq. 4.4) have the integer ell: a suspected bug of the C, one that can change results, kept here as the C has
+        it. It moves DC1's real-space vector by a chi^2 of 1.1e-6 (cosmolike/radial_weights.c, suspected bug 1)."""
         from pycosmolike._translated.cosmolike import radial_weights
         return radial_weights.W_RSD(l, a0, a1, ni)
 

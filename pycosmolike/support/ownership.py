@@ -9,8 +9,8 @@ Notes
 -----
 While the families run on the translation (`pycosmolike._translated`), every `Model` writes its state into the
 same global structures, and `Model.from_config` resets them (`initial_setup`), so a second setup in a process silently
-changes what the first model's next vector reads (one active `Model` per process; README, The classes). Each
-setup claims the globals here; a model whose token is not the active one raises instead of computing
+changes what the first model's next vector reads (one active `Model` per process; docs/status.md, Several models in
+one process). Each setup claims the globals here; a model whose token is not the active one raises instead of computing
 (`Model.activate` sets it up again). Code of the translation's that resets the globals by itself (its driver,
 `initial_setup` called directly) is not seen here.
 

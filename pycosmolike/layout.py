@@ -44,8 +44,13 @@ class Layout:
         The angular range in radians.
     theta : np.array, shape: `(ntheta,)`, dtype: ``float``
         The area-weighted center of each angular bin, in radians (real space).
+    angular_bins, sky : str
+        "averages" or "centers", and "curved" or "flat": how each angular bin's correlation is taken (real space).
     ell : np.array, shape: `(ncl,)`, dtype: ``float``
         The log-centered multipole of each band (Fourier space).
+    fourier_bands : str
+        "centers" or "averages": the bands' spectra at their centers, or averaged over their multipoles (Fourier
+        space; `band_limits`, `band_weights`).
     lrange : tuple of int
         The bands' lowest and highest multipoles; `lmax_shear` the shear's highest (Fourier space).
     ggl_exclude : np.array, shape: `(nexclude, 2)`, dtype: ``int``
@@ -105,6 +110,11 @@ class Layout:
                 raise ValueError(f"layout.theta_min_arcmin, theta_max_arcmin: {lay.theta_min_arcmin}, "
                                  f"{lay.theta_max_arcmin} (expected min < max)")
             self.theta = self.theta_centers()
+            self.angular_bins, self.sky = str(lay.angular_bins), str(lay.sky)
+            if self.angular_bins not in ("averages", "centers"):
+                raise ValueError(f"layout.angular_bins: {self.angular_bins!r} (expected 'averages' or 'centers')")
+            if self.sky not in ("curved", "flat"):
+                raise ValueError(f"layout.sky: {self.sky!r} (expected 'curved' or 'flat')")
             self.nbins = self.ntheta
         else:
             if not int(lay.n_cl) > 0:
@@ -115,6 +125,9 @@ class Layout:
             self.lrange = (int(lay.l_min), int(lay.l_max))
             self.lmax_shear = int(lay.l_max_shear)
             self.ell = self.band_centers()
+            self.fourier_bands = str(lay.fourier_bands)
+            if self.fourier_bands not in ("centers", "averages"):
+                raise ValueError(f"layout.fourier_bands: {self.fourier_bands!r} (expected 'centers' or 'averages')")
         self.ggl_exclude = np.array(lay.ggl_exclude, dtype=np.int32).reshape(-1, 2)
         self.shear_pairs = self.ggl_pairs = self.clustering_pairs = None
         self.sizes = self.starts = None
@@ -123,6 +136,7 @@ class Layout:
     def theta_centers(self) -> np.array:
         """The area-weighted center of each log-spaced angular bin, in radians.
 
+        Explained in: pycosmolike/layout.py#Layout.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::compute_binning_real_space.
         """
         logvtmin, logvtmax = math.log(self.vt[0]), math.log(self.vt[1])
@@ -137,15 +151,49 @@ class Layout:
     def band_centers(self) -> np.array:
         """The log-centered multipole of each band: exp(ln l_min + (i + 1/2) ln(l_max/l_min)/n_cl).
 
+        Explained in: pycosmolike/layout.py#Layout.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_binning_fourier (the band centers).
         """
-        logdl = (math.log(self.lrange[1]) - math.log(self.lrange[0]))/float(self.ncl)
-        return np.array([math.exp(math.log(self.lrange[0]) + (i + 0.5)*logdl) for i in range(self.ncl)])
+        return band_centers(self.lrange[0], self.lrange[1], self.ncl)
+
+    def band_limits(self) -> tuple:
+        """The bands' integer limits, inclusive: the edges rint(geomspace(l_min, l_max + 1, n_cl + 1)), each band from
+        an edge to the next one less 1, as the covariance's bands (`pycosmolike.forecast`)."""
+        return band_limits(self.lrange[0], self.lrange[1], self.ncl)
+
+    def band_weights(self) -> tuple:
+        """The integer multipoles of the bands, and the (2l + 1)-weighted average of each band over them.
+
+        Returns
+        -------
+        tuple
+            `ell`, shape `(nell,)`, from the first band's lowest multipole to the last one's highest; `weights`,
+            shape `(ncl, nell)`, each row (2l + 1)/N_band inside its band and 0 outside, N_band = sum of 2l + 1
+            (in the C's operations: (2l + 1) times the rounded 1/N_band, the last of an odd count divided).
+
+        Explained in: pycosmolike/layout.py#Layout.
+        Corresponds to: cosmolike/covariances/operators_cov.c#bandpower_operator_cov (its weights).
+        """
+        first, last = self.band_limits()
+        if np.any(last < first):  # Edges that round to the same multipole: a band with none.
+            raise ValueError(f"band_weights: {int(np.sum(last < first))} of the {self.ncl} bands from l = "
+                             f"{self.lrange[0]} to {self.lrange[1]} hold no integer multipole; use fewer bands")
+        ell = np.arange(int(first[0]), int(last[-1]) + 1, dtype=float)
+        weights = np.zeros((self.ncl, ell.size))
+        for b in range(self.ncl):
+            inside = (ell >= first[b]) & (ell <= last[b])
+            modes = (last[b] - first[b] + 1.0)*(last[b] + first[b] + 1.0)
+            weights[b, inside] = (2.0*ell[inside] + 1.0)*(1.0/modes)  # The C's pairs: the rounded reciprocal.
+            if (last[b] - first[b] + 1) % 2:  # The C's odd remainder, the band's last multipole, divided directly.
+                j = int(last[b]) - int(first[0])
+                weights[b, j] = (2.0*ell[j] + 1.0)/modes
+        return ell, weights
 
     def apply(self) -> None:
         """Write the probes (`like.probe`), the binning (`Ntable.Ntheta`, `Ntable.vt`), and the excluded pairs
         (`tomo.ggl_exclude`) into the translation's globals, each with a new cache key where CosmoLike draws one.
 
+        Explained in: pycosmolike/layout.py#Layout.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_probes,
         cosmolike/generic_interface.cpp#cosmolike_interface::init_binning_real_space (or `init_binning_fourier`),
         cosmolike/generic_interface.cpp#cosmolike_interface::init_ggl_exclude.
@@ -173,6 +221,7 @@ class Layout:
     def set_pairs(self, survey: Survey) -> None:
         """The pairs of each probe, in CosmoLike's row-major order, and each block's size and offset.
 
+        Explained in: pycosmolike/layout.py#Layout.
         Corresponds to: cosmolike/redshift_spline.c#test_zoverlap (the pair maps), cosmolike/redshift_spline.c#ZL,
         cosmolike/redshift_spline.c#ZS, cosmolike/redshift_spline.c#Z1, cosmolike/redshift_spline.c#Z2,
         cosmolike/generic_interface.cpp#cosmolike_interface::init_ntomo_powerspectra (the counts),
@@ -199,6 +248,7 @@ class Layout:
     def apply_pairs(self) -> None:
         """Write the pair counts into `tomo`, with a new `tomo.random_ggl`, and build the translation's pair maps here.
 
+        Explained in: pycosmolike/layout.py#Layout.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_ntomo_powerspectra.
         """
         from pycosmolike._translated.lib import log
@@ -213,3 +263,21 @@ class Layout:
         tomo.clustering_Npowerspectra = len(self.clustering_pairs)
         if len(self.ggl_pairs) > 0:  # The translation's maps, built here, single-threaded.
             redshift_spline.N_ggl(redshift_spline.ZL(0), redshift_spline.ZS(0))
+
+
+def band_centers(l_min: float, l_max: float, n_cl: int) -> np.array:
+    """The log-centered multipole of each of n_cl bands from l_min to l_max:
+    exp(ln l_min + (i + 1/2) ln(l_max/l_min)/n_cl).
+
+    Explained in: pycosmolike/layout.py.
+    Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_binning_fourier (the band centers).
+    """
+    logdl = (math.log(l_max) - math.log(l_min))/float(n_cl)
+    return np.array([math.exp(math.log(l_min) + (i + 0.5)*logdl) for i in range(int(n_cl))])
+
+
+def band_limits(l_min: int, l_max: int, n_cl: int) -> tuple:
+    """The integer limits, inclusive, of n_cl log-spaced bands from l_min to l_max: the edges
+    rint(geomspace(l_min, l_max + 1, n_cl + 1)), each band from an edge to the next one less 1."""
+    edges = np.rint(np.geomspace(int(l_min), int(l_max) + 1, int(n_cl) + 1)).astype(np.int32)
+    return edges[:-1], edges[1:] - 1

@@ -13,8 +13,10 @@ import math
 import numpy as np
 
 from pycosmolike.kernels import _accel
-from pycosmolike.kernels.background import (_chi_all_nb, _p_read_nb, _p_zcell_nb)
-from pycosmolike.kernels.tracers import (_gb1_nb, _gbmag_nb, _nz_lens_photoz_nb, _nz_source_photoz_nb)
+from pycosmolike.kernels.background import (_a_chi_nb, _chi_all_nb, _f_growth_nb, _hoverh0_nb, _p_read_nb,
+                                            _p_zcell_nb)
+from pycosmolike.kernels.tracers import (_W_RSD_combine_nb, _gb1_nb, _gbmag_nb, _nz_lens_photoz_nb,
+                                         _nz_source_photoz_nb)
 
 _GAMMA_T = 2  # gaussian_cov.py's _GAMMA_T
 _PROJECT_CHUNK = 256  # gaussian_cov.py's _PROJECT_CHUNK
@@ -176,6 +178,104 @@ def _limber_spectra_cov_power_nb(nell, ell_half, geometry, anchored, growth, pow
 
 
 @_accel.njit_parallel
+def _tatt_loop_rows_nb(ell, geometry, table, growth4, lnk_min, lnk_max, inv_step, nchunk, loop):
+    """Numba kernel of tatt_spectra_cov's reads of the ten one-loop rows: at each multipole and node, linear in ln k
+    at k = (ell+1/2)/f_K, times D^4; zero outside [lnk_min, lnk_max], and the last cell read at the last sample but
+    one, as the C does.
+
+    Parameters: ell [nell]; geometry [4][nnode] (a, chi, f_K, dchi); table [10][N], FPTIA's rows; growth4 [nnode],
+        D(a)^4; lnk_min, lnk_max, inv_step, the table's support and its inverse step in ln k; nchunk, the contiguous
+        chunks of multipoles spread over the threads (_accel.prange); loop [nell][nnode][10], written.
+    Returns: nothing.
+    """
+    nell, nnode, nrole, size = ell.shape[0], geometry.shape[1], table.shape[0], table.shape[1]
+    for chunk in _accel.prange(nchunk):
+        for index in range(chunk*nell//nchunk, (chunk+1)*nell//nchunk):
+            for node in range(nnode):
+                lnk = math.log((ell[index]+0.5)/geometry[2, node])
+                if not (lnk >= lnk_min and lnk <= lnk_max):
+                    for role in range(nrole):
+                        loop[index, node, role] = 0.0
+                    continue
+                position = (lnk-lnk_min)*inv_step
+                left = int(position)
+                fraction = position-left
+                if left+1 >= size:
+                    left = size-2
+                    fraction = 0.0
+                for role in range(nrole):
+                    loop[index, node, role] = (growth4[node]
+                                               * ((1.0-fraction)*table[role, left]+fraction*table[role, left+1]))
+
+
+@_accel.njit_parallel
+def _tatt_spectra_cov_nb(ell, geometry, window, nlens, amplitude, loop, pairs, nchunk, e_modes, b_modes):
+    """Numba kernel of tatt_spectra_cov's projection: for every pair of fields with a source, the sums over the nodes
+    of the gI, GI/IG, and II terms beyond NLA (E) and of the alignments' B modes, each one fused multiply-add per
+    node in node order, by the plain loop's operations; zero for two lenses.
+
+    Parameters: ell [nell]; geometry [4][nnode] (a, chi, f_K, dchi); window [3][nfield][nnode], the snapshot's
+        (density, lensing or magnification, NLA); nlens; amplitude [3][nsource][nnode], C1, C2, and b_TA; loop
+        [nell][nnode][10], the one-loop rows times D^4; pairs [2][npair] (int); nchunk, the contiguous chunks of
+        multipoles spread over the threads (_accel.prange); e_modes, b_modes [npair][nell], written.
+    Returns: nothing.
+    """
+    nell, nnode, npair = ell.shape[0], geometry.shape[1], pairs.shape[1]
+    nsource = amplitude.shape[1]
+    measure = np.empty(nnode)
+    for node in range(nnode):
+        distance = geometry[2, node]
+        measure[node] = geometry[3, node]/(distance*distance)
+    for chunk in _accel.prange(nchunk):
+        gi = np.empty((nsource, nnode))  # Each source's delta-I power beyond NLA, without its minus sign.
+        for index in range(chunk*nell//nchunk, (chunk+1)*nell//nchunk):
+            l = ell[index]
+            shift2 = (l+0.5)*(l+0.5)
+            spin = math.sqrt((l-1)*l*(l+1)*(l+2))/shift2
+            power = loop[index]
+            for source in range(nsource):
+                for node in range(nnode):
+                    ta_delta = power[node, 2]+power[node, 3]
+                    mix_delta = power[node, 6]+power[node, 7]
+                    gi[source, node] = (amplitude[0, source, node]*amplitude[2, source, node]*ta_delta
+                                        - 5.0*amplitude[1, source, node]*mix_delta)
+            for pair in range(npair):
+                first, second = pairs[0, pair], pairs[1, pair]
+                e_mode = b_mode = 0.0
+                if second >= nlens and first < nlens:
+                    n2, gi2 = window[0, second], gi[second-nlens]
+                    density, magnified = window[0, first], window[1, first]
+                    for node in range(nnode):
+                        galaxy = density[node]+l*(l+1)/shift2*magnified[node]
+                        e_mode = _accel.fma(measure[node], -spin*galaxy*n2[node]*gi2[node], e_mode)
+                elif second >= nlens:
+                    source1, source2 = first-nlens, second-nlens
+                    n1, n2, gi1, gi2 = window[0, first], window[0, second], gi[source1], gi[source2]
+                    lens1, lens2 = window[1, first], window[1, second]
+                    for node in range(nnode):
+                        c11, c12 = amplitude[0, source1, node], amplitude[0, source2, node]
+                        c21, c22 = amplitude[1, source1, node], amplitude[1, source2, node]
+                        b1, b2 = amplitude[2, source1, node], amplitude[2, source2, node]
+                        ta_delta = power[node, 2]+power[node, 3]
+                        mix_delta = power[node, 6]+power[node, 7]
+                        ii_e = (c11*c12
+                                * (b1*b2*power[node, 4]+(b1+b2)*ta_delta)
+                                - 5.0*(c11*c22+c12*c21)*mix_delta
+                                - 5.0*(c11*b1*c22+c12*b2*c21)*power[node, 8]
+                                + 25.0*c21*c22*power[node, 0])
+                        ii_b = (c11*c12*b1*b2*power[node, 5]
+                                - 5.0*(c11*b1*c22+c12*b2*c21)*power[node, 9]
+                                + 25.0*c21*c22*power[node, 1])
+                        delta_e = (spin*spin
+                                   * (-n1[node]*lens2[node]*gi1[node]-n2[node]*lens1[node]*gi2[node]
+                                      + n1[node]*n2[node]*ii_e))
+                        e_mode = _accel.fma(measure[node], delta_e, e_mode)
+                        b_mode = _accel.fma(measure[node], spin*spin*n1[node]*n2[node]*ii_b, b_mode)
+                e_modes[pair, index] = e_mode
+                b_modes[pair, index] = b_mode
+
+
+@_accel.njit_parallel
 def _limber_spectra_cov_windows_nb(ell, base, nlens, nchunk, window):
     """Numba kernel of limber_spectra_cov's window loop without RSD, for all nodes: each field's complete window at
     each multipole, density plus magnification for lens fields, the spin factor times (lensing + NLA) for source
@@ -205,6 +305,71 @@ def _limber_spectra_cov_windows_nb(ell, base, nlens, nchunk, window):
                         window[index, field, node] = (shear
                                                       * (base[1, field, node]
                                                          + base[2, field, node]))
+
+
+@_accel.njit_parallel
+def _limber_spectra_cov_windows_rsd_nb(ell, base, geometry, nlens, clustering_nbin, chi_max, a_args, nz_args,
+                                       chi_args, g_args, nchunk, window):
+    """Numba kernel of limber_spectra_cov's window loop with RSD, for all nodes: as _limber_spectra_cov_windows_nb,
+    with the Limber RSD window W_RSD(ell+1/2, a, a_chi(chi (ell+3/2)/(ell+1/2)), field) added to each lens field's
+    window, through the twins of a_chi, nz_lens_photoz, hoverh0, and f_growth (W_RSD's f_rsd), each value by the
+    plain loop's operations (W_RSD's terms as _W_RSD_combine_nb forms them). The first point's n, H/H0, and f
+    depend on the node alone and are formed once per node.
+
+    Parameters: ell [nell]; base [3][nfield][nnode], the snapshot's windows; geometry [4][nnode] (a, chi, f_K,
+        dchi); nlens; clustering_nbin, redshift.clustering_nbin (W_RSD's bin check); chi_max, the distance table's
+        end in c/H0; a_args, nz_args, chi_args, g_args: the twins' arguments (cosmo3D.a_chi_args,
+        redshift_spline.nz_lens_photoz_args, cosmo3D.chi_args, cosmo3D.f_growth_args); nchunk, the contiguous
+        chunks of multipoles spread over the threads (_accel.prange); window [nell][nfield][nnode], written.
+    Returns: True, or False when a shifted distance is beyond the table, a scale factor outside (0, 1), or a lens
+        field beyond the clustering bins (W_RSD's and the plain loop's fatal errors; the caller then runs the plain
+        loop, which reports them).
+    """
+    nell = ell.shape[0]
+    nfield = base.shape[1]
+    nnode = window.shape[2]
+    if nlens > clustering_nbin:
+        return False
+    n0 = np.empty((nlens, nnode))
+    hf0 = np.empty((2, nnode))
+    for node in range(nnode):
+        a = geometry[0, node]
+        if not (a > 0) or not (a < 1):
+            return False
+        hf0[1, node] = _f_growth_nb(1.0 / a - 1.0, g_args)
+        hf0[0, node] = _hoverh0_nb(a, chi_args)
+        for field in range(nlens):
+            n0[field, node] = _nz_lens_photoz_nb(1. / a - 1., field, nz_args)
+    bad = np.zeros(nchunk, dtype=np.int64)
+    for chunk in _accel.prange(nchunk):
+        for index in range(chunk*nell//nchunk, (chunk+1)*nell//nchunk):
+            ell_value = ell[index]
+            ell_shift = ell_value+0.5
+            magnification = ell_value*(ell_value+1.0)/(ell_shift*ell_shift)
+            shear = (math.sqrt((ell_value-1.0)*ell_value*(ell_value+1.0)*(ell_value+2.0))
+                     / (ell_shift*ell_shift))
+            for node in range(nnode):
+                chi_shift = geometry[1, node]*(ell_shift+1.0)/ell_shift
+                if chi_shift > chi_max:
+                    bad[chunk] = 1
+                    continue
+                a_shift = _a_chi_nb(chi_shift, a_args)
+                if not (a_shift > 0) or not (a_shift < 1):
+                    bad[chunk] = 1
+                    continue
+                f1 = _f_growth_nb(1.0 / a_shift - 1.0, g_args)
+                h1 = _hoverh0_nb(a_shift, chi_args)
+                for field in range(nlens):
+                    n1 = _nz_lens_photoz_nb(1. / a_shift - 1., field, nz_args)
+                    value = base[0, field, node] + magnification*base[1, field, node]
+                    value += _W_RSD_combine_nb(ell_shift, n0[field, node], hf0[0, node], hf0[1, node], n1, h1, f1)
+                    window[index, field, node] = value
+            for field in range(nlens, nfield):
+                for node in range(nnode):
+                    window[index, field, node] = (shear
+                                                  * (base[1, field, node]
+                                                     + base[2, field, node]))
+    return bad.sum() == 0
 
 
 @_accel.njit
@@ -698,6 +863,117 @@ def _gaussian_matrix_cov_nb(tasks, rows, spectra, b_spectra, has_b, noise, kerne
                 for bin in range(nbin):
                     block[bin, bin] += _gaussian_noise_pair_cov_nb(left_probe, right_probe, a, b, c, d,
                                                                                 noise[a], noise[b], pair_area[bin])
+            for left in range(nbin):
+                start = left if first == second else 0
+                for right in range(start, nbin):
+                    i = first*nbin+left
+                    j = second*nbin+right
+                    output[i, j] = block[left, right]
+                    output[j, i] = block[left, right]
+
+
+@_accel.njit_parallel
+def _gaussian_pair_weights_nb(kernels, nbin, start, stencil, pairs, weights):
+    """The compressed Gaussian projection's weights (the package's own, an option; no C counterpart): for each pair
+    of probes (p, q) and bins (i, j), weights[pair][n][i][j] = the sum over the multipoles of K_p[i](l) K_q[j](l)
+    times l's interpolation weight on node n (cubic Lagrange in ln(l + 1/2) on four nodes, divided by 2l + 1 by the
+    caller), so that the Gaussian block sum_l K_p[i] K_q[j] G(l) becomes sum_n weights[n][i][j] (2l_n + 1) G(l_n);
+    exact where the nodes are every multipole. Parallel over (pair, i).
+
+    Parameters: kernels [4*nbin][nell]; nbin; start int [nell], the first of each multipole's four nodes; stencil
+        [nell][4], its weights on them (already divided by 2l + 1); pairs int [2*npair], the probe pairs; weights
+        [npair][nnode][nbin][nbin], written.
+    Returns: nothing.
+    """
+    npair = pairs.shape[0]//2
+    nnode = weights.shape[1]
+    nell = start.shape[0]
+    for task in _accel.prange(npair*nbin):
+        pair = task//nbin
+        i = task % nbin
+        p = pairs[2*pair]
+        q = pairs[2*pair+1]
+        for n in range(nnode):
+            for j in range(nbin):
+                weights[pair, n, i, j] = 0.0
+        for node in range(nell):
+            left = kernels[p*nbin+i, node]
+            if left == 0.0:
+                continue
+            n = start[node]
+            for k in range(4):
+                a = left*stencil[node, k]
+                if a == 0.0:
+                    continue
+                for j in range(nbin):
+                    weights[pair, n+k, i, j] += a*kernels[q*nbin+j, node]
+
+
+@_accel.njit_parallel
+def _gaussian_matrix_compressed_nb(tasks, rows, spectra, b_spectra, has_b, noise, weights, pair_index, nbin, nfield,
+                                   fsky, pair_area, nchunk, output):
+    """The real-space Gaussian matrix from the compressed weights (`_gaussian_pair_weights_nb`): the terms of
+    _gaussian_matrix_cov_nb (Wick's products of the spectra and the mixed noise, the B modes of the xi blocks with
+    their sign, and the pure noise on the diagonal from the pair areas), with the spectra at the nodes only.
+
+    Parameters: tasks int [2*ntask]; rows int [nobs*3]; spectra, b_spectra [nfield*nfield][nnode], at the nodes;
+        has_b; noise [nfield]; weights [npair][nnode][nbin][nbin]; pair_index int [16], the pair of probes (p, q)
+        at 4p + q, negative (-1 - pair) where only (q, p) is stored; nbin, nfield; fsky; pair_area [nbin]; nchunk;
+        output [nobs*nbin][nobs*nbin], written in full.
+    Returns: nothing.
+    """
+    ntask = tasks.shape[0]//2
+    nnode = weights.shape[1]
+    for chunk in _accel.prange(nchunk):
+        g = np.empty(nnode)
+        block = np.empty((nbin, nbin))
+        for index in range(chunk*ntask//nchunk, (chunk+1)*ntask//nchunk):
+            first = tasks[2*index]
+            second = tasks[2*index+1]
+            a = rows[3*first+1]
+            b = rows[3*first+2]
+            c = rows[3*second+1]
+            d = rows[3*second+2]
+            left_probe = rows[3*first]
+            right_probe = rows[3*second]
+            noise_ac = noise[a] if a == c else 0.0
+            noise_bd = noise[b] if b == d else 0.0
+            noise_ad = noise[a] if a == d else 0.0
+            noise_bc = noise[b] if b == c else 0.0
+            ac = spectra[a*nfield+c]
+            bd = spectra[b*nfield+d]
+            ad = spectra[a*nfield+d]
+            bc = spectra[b*nfield+c]
+            for n in range(nnode):
+                g[n] = (ac[n]*bd[n] + ad[n]*bc[n] + ac[n]*noise_bd + noise_ac*bd[n] + ad[n]*noise_bc
+                        + noise_ad*bc[n])/fsky
+            if has_b and left_probe <= _XI_MINUS and right_probe <= _XI_MINUS:
+                sign = 1.0 if left_probe == right_probe else -1.0
+                bac = b_spectra[a*nfield+c]
+                bbd = b_spectra[b*nfield+d]
+                bad = b_spectra[a*nfield+d]
+                bbc = b_spectra[b*nfield+c]
+                for n in range(nnode):
+                    g[n] += sign*(bac[n]*bbd[n] + bad[n]*bbc[n] + bac[n]*noise_bd + noise_ac*bbd[n]
+                                  + bad[n]*noise_bc + noise_ad*bbc[n])/fsky
+            stored = pair_index[4*left_probe+right_probe]
+            pair = stored if stored >= 0 else -1 - stored
+            for i in range(nbin):
+                for j in range(nbin):
+                    block[i, j] = 0.0
+            for n in range(nnode):
+                gn = g[n]
+                if stored >= 0:
+                    for i in range(nbin):
+                        for j in range(nbin):
+                            block[i, j] += weights[pair, n, i, j]*gn
+                else:
+                    for i in range(nbin):
+                        for j in range(nbin):
+                            block[i, j] += weights[pair, n, j, i]*gn
+            for bin in range(nbin):
+                block[bin, bin] += _gaussian_noise_pair_cov_nb(left_probe, right_probe, a, b, c, d, noise[a],
+                                                               noise[b], pair_area[bin])
             for left in range(nbin):
                 start = left if first == second else 0
                 for right in range(start, nbin):

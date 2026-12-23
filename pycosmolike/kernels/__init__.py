@@ -9,6 +9,7 @@ limber : The Limber integrals at the quadrature nodes, the RSD kernel, and the t
 nonlimber : The non-Limber engines' radial kernels and sums.
 legendre : The real-space operators and the Legendre sums.
 fftlog : FFTLog's two phases (the non-Limber engines' transforms).
+fastpt : FAST-PT's tensor transform between its FFTs, and its table's reads (the TATT alignments).
 linalg : The inverse covariance's masks and fill.
 tables : The tables' reader (the fields of a text table).
 halo : The halo model (mass function, bias, concentration, NFW profile) and the halo-model covariance's terms.
@@ -23,8 +24,8 @@ threads is set in `support/accel.py`. The allocators are the translation's.
 
 """
 
-from pycosmolike.kernels import (background, covariance, fftlog, halo, legendre, limber, linalg, nonlimber, splines,
-                                 tables, tracers)
+from pycosmolike.kernels import (background, covariance, fastpt, fftlog, halo, legendre, limber, linalg, nonlimber,
+                                 splines, tables, tracers)
 
-__all__ = ["background", "covariance", "fftlog", "halo", "legendre", "limber", "linalg", "nonlimber", "splines",
-           "tables", "tracers"]
+__all__ = ["background", "covariance", "fastpt", "fftlog", "halo", "legendre", "limber", "linalg", "nonlimber",
+           "splines", "tables", "tracers"]

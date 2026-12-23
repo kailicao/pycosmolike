@@ -49,7 +49,7 @@ def likelihoods():
     out = {}
     for space, folder, sections in (("real", os.path.join(data, "dc1_real"), {}),
                                     ("fourier", os.path.join(data, "fourier", "dc1_fourier"),
-                                     {"layout": {"ggl_exclude": [[7, 0], [7, 1]]}})):
+                                     {"layout": {"ggl_exclude": [[7, 0], [7, 1]], "fourier_bands": "centers"}})):
         cfg = Config.from_dataset(folder, "dc1.dataset", **sections)
         model = Model.from_config(cfg)
         like = Likelihood.from_config(cfg, model.layout)

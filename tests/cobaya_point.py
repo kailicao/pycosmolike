@@ -7,6 +7,12 @@ Usage: python cobaya_point.py [camb]
   camb:   Cobaya's CAMB theory parameterized as the challenge's EXAMPLE_MCMC.yaml, without k_per_logint (as
           tests/camb_inputs.py's CAMB run ends up) the chi^2 within CAMB_TOLERANCE of the tables', and with the
           challenge's k_per_logint 20 (the Roman likelihood's setting) its difference reported.
+Both also run the challenge's Fourier-space `.dataset` on its saved tables with the adapter's option `ggl_exclude`
+[[7, 0], [7, 1]], as the challenge's EXAMPLE_MCMC.yaml sets it: the log-likelihood equal to -chi^2/2 of Model and
+Likelihood with the same pairs left out (bit for bit), on the challenge's number of entries, one lens-source pair
+more than the configuration's default. Both also evaluate `covariance: model` at low accuracy, the likelihood given its
+nuisance parameters alone: the log-likelihood equal to VaryingCovarianceLikelihood's on the same tables, bit for bit;
+and the same with the super-sample responses held at another point (`covariance_held_at`), which must matter.
 Prints PASS or FAILED; exit status 1 on a failure.
 """
 import json
@@ -24,6 +30,10 @@ B = os.environ["PYCOSMOLIKE_DATA"]
 DATASET = os.path.join(B, "dc1_real", "dc1.dataset")
 TABLES = os.path.join(B, "camb_dc1_real_ml.npz")
 PARAMS = json.load(open(os.path.join(HERE, "params", "dc1_real_ml.json")))
+FOURIER_DATASET = os.path.join(B, "fourier", "dc1_fourier", "dc1.dataset")
+FOURIER_TABLES = os.path.join(B, "camb_dc1_fourier_ml.npz")
+FOURIER_PARAMS = json.load(open(os.path.join(HERE, "params", "dc1_fourier_ml.json")))
+CHALLENGE_GGL_EXCLUDE = [[7, 0], [7, 1]]
 # Cobaya's CAMB without k_per_logint against the saved tables: the largest |Delta chi^2| allowed. The tables reach the
 # classes through Cobaya's power-spectrum interpolators, not through CAMB's own as in tests/camb_inputs.py: At the ML
 # point, ln P (linear, linear cb, and nonlinear) differs from the saved tables' by at most 1.8e-13, in about 3% of its
@@ -47,8 +57,8 @@ class SavedTables(Theory):
         state["pycosmolike_tables"] = self.tables
 
 
-def nuisance():
-    return {k: v for k, v in PARAMS.items() if k.startswith("roman_")}
+def nuisance(params=PARAMS):
+    return {k: v for k, v in params.items() if k.startswith("roman_")}
 
 
 def run_tables():
@@ -75,6 +85,73 @@ def run_tables():
     print(f"tables: Model and Likelihood directly: chi2 {ref!r}; "
           f"{'IDENTICAL' if ref == chi2 else 'DIFFERENT'} to the adapter's")
     return logl, logl == -0.5*chi2 and ref == chi2
+
+
+def run_fourier_tables():
+    """The challenge's Fourier-space `.dataset` through the adapter, with its `ggl_exclude`; returns whether the
+    log-likelihood is the direct one's, bit for bit, on the direct likelihood's entries."""
+    nuis = nuisance(FOURIER_PARAMS)
+    info = {"likelihood": {"pycosmolike": {"class": "pycosmolike.cobaya.CosmolikeLikelihood",
+                                           "config": FOURIER_DATASET, "cosmology_tables": "tables",
+                                           "ggl_exclude": CHALLENGE_GGL_EXCLUDE, "input_params": list(nuis)}},
+            "theory": {"saved": {"external": SavedTables, "path": FOURIER_TABLES, "input_params": ["tables_point"]}},
+            "params": dict(nuis, tables_point=0.0)}
+    model = get_model(info)
+    logl = model.loglikes({})[0][0]
+    like = model.likelihood["pycosmolike"]
+    from pycosmolike.config import Config
+    from pycosmolike.likelihood import Likelihood
+    from pycosmolike.model import Model
+    folder, name = os.path.dirname(FOURIER_DATASET), os.path.basename(FOURIER_DATASET)
+    default = Config.from_dataset(folder, name).layout.ggl_exclude
+    cfg = Config.from_dataset(folder, name, layout={"ggl_exclude": CHALLENGE_GGL_EXCLUDE})
+    m = Model.from_config(cfg)
+    lk = Likelihood.from_config(cfg, m.layout)
+    lk.apply()
+    m.update(FOURIER_PARAMS, dict(np.load(FOURIER_TABLES)))
+    ref = lk.chi2(m.compute_data_vector(lk.mask))
+    same = logl == -0.5*ref
+    kept = int(np.sum(like.like.mask)) == int(np.sum(lk.mask))
+    print(f"fourier tables, ggl_exclude {CHALLENGE_GGL_EXCLUDE} (the default {default}): Cobaya loglike {logl!r}; "
+          f"-chi2/2 of Model and Likelihood {-0.5*ref!r}; {'IDENTICAL' if same else 'DIFFERENT'}; "
+          f"{int(np.sum(lk.mask))} entries kept, {'the same' if kept else 'DIFFERENT'} in the adapter")
+    return same and kept
+
+
+def run_model_covariance(held=None):
+    """`covariance: model` with the cosmology in the tables alone, not among the likelihood's parameters; returns
+    whether the log-likelihood is `VaryingCovarianceLikelihood`'s at the whole point, bit for bit. `held`: the point
+    whose super-sample responses are held."""
+    choices = {"neutrinos": "cb", **({} if held is None else {"super_sample": "response_held"})}
+    info = {"likelihood": {"pycosmolike": {"class": "pycosmolike.cobaya.CosmolikeLikelihood",
+                                           "config": DATASET, "cosmology_tables": "tables", "covariance": "model",
+                                           "covariance_low": True, "covariance_choices": choices,
+                                           "covariance_held_at": held,
+                                           "input_params": list(nuisance())}},
+            "theory": {"saved": {"external": SavedTables, "input_params": ["tables_point"]}},
+            "params": dict(nuisance(), tables_point=0.0)}
+    logl = get_model(info).loglikes({})[0][0]
+    from pycosmolike.config import Config
+    from pycosmolike.likelihood import Likelihood, VaryingCovarianceLikelihood
+    from pycosmolike.model import Model
+    cfg = Config.from_dataset(os.path.dirname(DATASET), os.path.basename(DATASET))
+    m = Model.from_config(cfg)
+    lk = Likelihood.from_config(cfg, m.layout)
+    lk.apply()
+    tables = dict(np.load(TABLES))
+    m.update(PARAMS, tables)
+    varying = VaryingCovarianceLikelihood.from_model(lk.data, m, lk.mask, low=True, choices=choices)
+    if held is not None:
+        from pycosmolike.cosmology.camb_run import likelihood_tables
+        varying.update((held, likelihood_tables(held)))
+    varying.update((PARAMS, tables))
+    m.activate()
+    m.update(PARAMS, tables)
+    ref = varying.loglike(m.compute_data_vector(lk.mask))
+    print(f"covariance: model{'' if held is None else ', responses held at another point'}, the cosmology from the "
+          f"tables: Cobaya loglike {logl!r}; "
+          f"{'IDENTICAL' if logl == ref else 'DIFFERENT'} to VaryingCovarianceLikelihood's {ref!r}")
+    return logl == ref
 
 
 def run_camb(logl_tables):
@@ -118,6 +195,9 @@ def run_camb(logl_tables):
 
 if __name__ == "__main__":
     lt, ok = run_tables()
+    ok = run_fourier_tables() and ok
+    ok = run_model_covariance() and ok
+    ok = run_model_covariance(dict(PARAMS, omegam=PARAMS["omegam"] + 0.01)) and ok
     if len(sys.argv) > 1 and sys.argv[1] == "camb":
         ok = run_camb(lt) and ok
     print("PASS" if ok else "FAILED", flush=True)

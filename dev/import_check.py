@@ -1,6 +1,7 @@
 """The scripts of tests/, examples/, and dev/ import only the package, so that they run against an installed copy of
 it: every module they import is Python's own, a dependency (below), the package itself, or, in tests/, one of the
-two scripts that make and compare its inputs (camb_inputs, fourier_project) or the code it is compared with (COMPARED);
+two scripts that make and compare its inputs (camb_inputs, fourier_project) or the code it is compared with (COMPARED),
+or, in dev/, a package of the independent checks (INDEPENDENT);
 and none puts tests/ on sys.path.
 The package itself changes no sys.path (the code it borrows is found on Python's own path), and the package's
 environment variables named anywhere are those of VARIABLES: one folder of inputs for the scripts, PYCOSMOLIKE_DATA.
@@ -21,7 +22,10 @@ import sys
 DEPENDENCIES = {"numpy", "scipy", "numba", "llvmlite", "yaml", "camb", "cobaya", "mpmath", "matplotlib", "getdist",
                 "threadpoolctl"}
 TEST_INPUTS = {"camb_inputs", "fourier_project"}  # tests/: the CAMB inputs and the Fourier comparison
-COMPARED = {"cosmolike_notebook_utils", "roman_real_covariance"}  # tests/: the code they compare the package with
+# tests/: the code they compare the package with (the core's, the Roman project's, and a function's first form)
+COMPARED = {"cosmolike_notebook_utils", "roman_real_covariance", "hod_one_halo_plain"}
+# dev/: the packages of the independent checks (docs/checks/independent.md), never a dependency
+INDEPENDENT = {"pyccl", "healpy", "healsparse"}
 VARIABLES = {
     "PYCOSMOLIKE_DATA",  # the scripts: the folder with the survey's files and the CAMB tables they run on
     "PYCOSMOLIKE_TABLES",  # the package: the folder of the binary copies of the tables it reads
@@ -143,7 +147,7 @@ def main(repo):
                 rel = os.path.relpath(path, repo)
                 tree = ast.parse(open(path).read(), path)
                 n += 1
-                ok = allowed | (TEST_INPUTS | COMPARED if folder == "tests" else set())
+                ok = allowed | {"tests": TEST_INPUTS | COMPARED, "dev": INDEPENDENT}.get(folder, set())
                 bad += [f"{rel}:{line}: import {m}" for line, m in imports(tree) if m not in ok]
                 bad += [f"{rel}:{line}: tests/ put on sys.path" for line in path_changes(tree, "tests")]
     for root, _, files in os.walk(os.path.join(repo, "pycosmolike")):

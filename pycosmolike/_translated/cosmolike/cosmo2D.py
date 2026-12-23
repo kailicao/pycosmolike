@@ -27,6 +27,7 @@ import cmath
 from pycosmolike.kernels.limber import (_C_gg_tomo_limber_rsd_nb, _C_gg_tomo_limber_sum_nb, _C_gs_tomo_limber_sum_nb,
                                         _C_ss_tomo_limber_sum_nb, _limber_lens_weights_nb, _limber_p_nodes_nb,
                                         _limber_source_weights_nb)
+from pycosmolike.kernels.fastpt import _table_rows_nb
 from pycosmolike.kernels.limber import (_create_cosmo_nodes_nb, _limber_coarse_to_dense_nb, _limber_fill_interp_nb)
 from pycosmolike.kernels.legendre import (_legendre_sums_nb, _legendre_sums_xipm_nb)
 from pycosmolike.kernels.fftlog import (_bias_nb, _gl_nb as _cfftlog_ells_p2_gl_nb,
@@ -2149,13 +2150,17 @@ def C_gs_tomo_limber_work(cn_all: list, lx: np.ndarray, ell_prefactor: np.ndarra
     # OpenMP: for collapse(2) schedule(static) over (zl, p) (C line 4245)
     # (C lines 4246-4327)
     p_nb = False
-    if 0 == hod and 0 == rsd and not tatt and 0 == nonlinear_bias:  # the Numba kernel of the
-        nlens = structs.redshift.clustering_nbin                                         # loop below (accel.py)
+    if 0 == hod and 0 == rsd and 0 == nonlinear_bias:  # the Numba kernels of the loop below (accel.py)
+        nlens = structs.redshift.clustering_nbin
         cn_stack, npts_all = cosmo_nodes_stack(cn_all, nlens, npts_max)
         p_nb = table is None or limber_p_nodes_numba(cn_stack, npts_all, nlens, lx, nell, False, False, apivw,
                                                      invgf2w, KIA[0])
         if p_nb and table_lin is not None:
             p_nb = limber_p_nodes_numba(cn_stack, npts_all, nlens, lx, nell, True, True, apivw, invgf2w, KIA[9])
+        if p_nb and tatt:  # the one-loop rows of the TATT terms
+            _table_rows_nb(np.asarray(npts_all[:nlens]), cn_stack[:, CN_FK], np.asarray(lx[:nell], dtype=np.float64),
+                           np.asarray([structs.FPTIA.tab[row][:structs.FPTIA.N] for row in GS_IA_SRC]), limTATT[0],
+                           limTATT[1], limTATT[2], KIA[2:6])
     for zl in range(0 if p_nb else structs.redshift.clustering_nbin):
         for p in range(npts_max):
             cn = cn_all[zl]

@@ -1,6 +1,6 @@
 """OpenMP's runtime library (omp.h) as CosmoLike calls it, for the serial translation.
 
-Stands for the runtime calls by their C names (README, Conventions: Outside libraries). The translation runs every
+Stands for the runtime calls by their C names (docs/conventions.md: Outside libraries). The translation runs every
 parallel loop in order, in one thread (its pragmas are comments), so the runtime is that of a one-thread team: the
 maximum number of threads is 1 and the thread number 0, whatever omp_set_num_threads asked for. A C build run with
 more threads sizes its per-thread work arrays by omp_get_max_threads(), so its tables can differ in size, not in

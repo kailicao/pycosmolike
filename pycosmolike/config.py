@@ -64,9 +64,18 @@ class Config:
     accuracy : Section
         The accuracy boosts and grids (CosmoLike's `Ntable`): `accuracy_boost`, `integration_accuracy`, `lmax`,
         `fpt_internal_boost` (the FAST-PT grid), `nonlimber_boost` (the non-Limber chi grid), `halo_ia_lmax` (the
-        highest multipole of the halo-model alignments' satellite profile: 2, 4, or 6), and
+        highest multipole of the halo-model alignments' satellite profile: 2, 4, or 6),
         `cosmolike_version`, the code whose outputs are reproduced ("3ab49b0" or "dc1", `pycosmolike.support.settings`;
-        by default the package's setting when the configuration is made, itself `PYCOSMOLIKE_VERSION` or "3ab49b0").
+        by default the package's setting when the configuration is made, itself `PYCOSMOLIKE_VERSION` or "3ab49b0"),
+        `source_edge`, the far edge of the source integrals ("shifted", the default, "fixed", the June 2025
+        code's, or a redshift, which keeps the vector smooth in the photo-z shifts when it is a little below the n(z)
+        table's top; `pycosmolike.support.settings`), `nonlimber_magnification`, where the lenses' magnification enters
+        clustering's non-Limber sums: "lens_range", the default, everywhere in front of the lenses, or "nz_range",
+        within the bin's own n(z) alone, an error of the core until its commit ad317e3 (Sep 30, 2026), with which the
+        challenge's magnified real-space vector was made (docs/versions.md), and `nonlimber_tolerance`, the relative
+        difference at which gamma_t's and w's spectra go over from the non-Limber sums to Limber: None, the default,
+        for the core's (0.01 and 0.002), whose switch jumps from one block of multipoles to the next as the parameters
+        move; 0 keeps the sums up to the fixed multipole 150, so that the vector is smooth in the parameters.
     survey : Section
         The samples' n(z) files and their reconstruction: `lens_nz_file`, `lens_ntomo`, `source_nz_file`,
         `source_ntomo`, `photoz_histogram_akima`, `photoz_histogram_akima_factor`, `photoz_interpolation_type`,
@@ -74,13 +83,22 @@ class Config:
         intrinsic alignments of `tracers.IA_redshift_evolution` 1; no default).
     layout : Section
         What is measured: `probes` ("3x2pt"), `space` ("real" or "fourier"), `n_theta`, `theta_min_arcmin`,
-        `theta_max_arcmin` (real space), `n_cl`, `l_min`, `l_max`, `l_max_shear` (Fourier space: the band powers),
-        `ggl_exclude` (lens-source pairs left out).
+        `theta_max_arcmin` (real space), `angular_bins` ("averages", the default: each correlation averaged over its
+        bin, as CosmoLike has it; or "centers": at the bin's area-weighted mean angle), `sky` ("curved", the default:
+        full-sky sums over Wigner's functions; or "flat": Bessel functions of (l + 1/2) theta),
+        `n_cl`, `l_min`, `l_max`, `l_max_shear` (Fourier space: the band powers),
+        `fourier_bands` ("averages", the default: the (2l + 1)-weighted average of each band's spectra over its
+        integer multipoles, as the covariance's band operator has them; or "centers": each band's spectra at its
+        log-centered multipole, as CosmoLike's Fourier vector and DC1's data have them, which the comparisons with
+        the C, the reproduction of DC1, and a Fourier `.dataset` (`from_dataset`) use), `ggl_exclude` (lens-source
+        pairs left out).
     cosmology : Section
         `linear` (the run mode of P_delta: True for linear, False for Halofit's table).
     tracers : Section
         The tracers' models: `IA_model` (0 NLA, 1 TATT), `IA_redshift_evolution`, `IA_code`, `bias_model`
-        (six codes, [b1, b2, bs2, b3, bmag, bK]), `include_HOD_GX`, `include_halo_IA`, `param_prefix` (the
+        (six codes, [b1, b2, bs2, b3, bmag, bK]), `include_HOD_GX`, `include_halo_IA`, `include_RSD_GG` (1, the
+        default: the linear redshift-space distortions in galaxy clustering, Limber and non-Limber, as CosmoLike's
+        fixed `include_RSD_GG` of cosmolike/cosmo2D.c; 0 leaves them out), `param_prefix` (the
         prefix of the nuisance parameters' names, "roman_"), `lens_photoz_param` (the parameter of the lens
         photo-z shifts: "DZ_S", the sources', as the challenge's yaml ties them), `luminosity_function` (the
         luminosity functions of `IA_redshift_evolution` 1, "GAMA" or "DEEP2"; no default, ignored by the other
@@ -108,16 +126,19 @@ class Config:
 
     DEFAULTS = {
         "accuracy": {"accuracy_boost": 1.0, "integration_accuracy": 0, "lmax": 100000,
-                     "fpt_internal_boost": 1.0, "nonlimber_boost": 1.0, "halo_ia_lmax": 6, "cosmolike_version": None},
+                     "fpt_internal_boost": 1.0, "nonlimber_boost": 1.0, "halo_ia_lmax": 6, "cosmolike_version": None,
+                     "source_edge": "shifted", "nonlimber_magnification": "lens_range",
+                     "nonlimber_tolerance": None},
         "survey": {"lens_nz_file": "", "lens_ntomo": 0, "source_nz_file": "", "source_ntomo": 0,
                    "photoz_histogram_akima": 0, "photoz_histogram_akima_factor": 3,
                    "photoz_interpolation_type": 0, "photoz_zmid_convention": 0, "m_lim": None},
         "layout": {"probes": "3x2pt", "space": "real", "n_theta": 15, "theta_min_arcmin": 2.5,
-                   "theta_max_arcmin": 250.0, "n_cl": 15, "l_min": 30, "l_max": 4000, "l_max_shear": 4000,
+                   "theta_max_arcmin": 250.0, "angular_bins": "averages", "sky": "curved",
+                   "n_cl": 15, "l_min": 30, "l_max": 4000, "l_max_shear": 4000, "fourier_bands": "averages",
                    "ggl_exclude": [[6, 0], [7, 0], [7, 1]]},
         "cosmology": {"linear": False},
         "tracers": {"IA_model": 0, "IA_redshift_evolution": 3, "IA_code": 0, "bias_model": [0, 0, 0, 1, 0, 0],
-                    "include_HOD_GX": 0, "include_halo_IA": 0, "param_prefix": "roman_",
+                    "include_HOD_GX": 0, "include_halo_IA": 0, "include_RSD_GG": 1, "param_prefix": "roman_",
                     "lens_photoz_param": "DZ_S", "luminosity_function": None},
         "twopoint": {"adopt_limber_gs": 0, "adopt_limber_gg": 0},
         "likelihood": {"data_file": "", "cov_file": "", "mask_file": "", "use_baryon_pca": False,
@@ -172,7 +193,11 @@ class Config:
         Config
 
         """
-        import yaml  # PyYAML, needed only here.
+        try:
+            import yaml  # PyYAML, needed only here.
+        except ImportError as e:
+            raise ImportError("Config.from_yaml and Config.roman_real need PyYAML: pip install 'pycosmolike[yaml]' "
+                              "(or [forecast], with CAMB)") from e
         with open(path) as f:
             values = yaml.safe_load(f) or {}
         cfg = cls.from_dict(values)
@@ -187,7 +212,10 @@ class Config:
 
     @classmethod
     def from_dataset(cls, folder: str, dataset: str, **sections: dict) -> "Config":
-        """A configuration from a `.dataset` file (key = value lines), with the defaults for the rest.
+        """A configuration from a `.dataset` file (key = value lines), with the defaults for the rest. A `.dataset` in
+        Fourier space (the challenge's) takes the bands' centers (`layout.fourier_bands`), as its data were made;
+        its lens-source pairs left out (`layout.ggl_exclude`), which the format does not hold, differ from one
+        dataset to another and are given in `sections`.
 
         Parameters
         ----------
@@ -210,8 +238,11 @@ class Config:
                     k, v = (s.strip() for s in line.split("=", 1))
                     d[k] = v
         if "n_cl" in d:  # Fourier space: the band powers (cocoa_roman_fourier's dataset).
+            # At the bands' centers, as the Fourier challenge's data were made (docs/checks/fourier-space.md); the
+            # layout's default, the averages, holds everywhere else.
             layout = {"space": "fourier", "n_cl": int(d["n_cl"]), "l_min": int(float(d["l_min"])),
-                      "l_max": int(float(d["l_max"])), "l_max_shear": int(float(d["l_max_shear"]))}
+                      "l_max": int(float(d["l_max"])), "l_max_shear": int(float(d["l_max_shear"])),
+                      "fourier_bands": "centers"}
         else:
             layout = {"n_theta": int(d["n_theta"]), "theta_min_arcmin": float(d["theta_min_arcmin"]),
                       "theta_max_arcmin": float(d["theta_max_arcmin"])}
@@ -283,6 +314,13 @@ class Config:
             raise ValueError(f"accuracy.nonlimber_boost: {a.nonlimber_boost} (expected > 0)")
         if a.halo_ia_lmax not in (2, 4, 6):
             raise ValueError(f"accuracy.halo_ia_lmax: {a.halo_ia_lmax} (expected 2, 4, or 6)")
+        from pycosmolike.support import settings
+        settings.check_source_edge(a.source_edge)
+        if a.nonlimber_magnification not in ("lens_range", "nz_range"):
+            raise ValueError(f"accuracy.nonlimber_magnification: {a.nonlimber_magnification!r} (expected 'lens_range' "
+                             "or 'nz_range')")
+        if a.nonlimber_tolerance is not None and not float(a.nonlimber_tolerance) >= 0:
+            raise ValueError(f"accuracy.nonlimber_tolerance: {a.nonlimber_tolerance} (expected None, or >= 0)")
         dc1 = self.is_dc1()
         n_a = self.N_A_DC1 if dc1 else self.N_A
         n_ell = self.N_ELL_DC1 if dc1 else self.N_ELL
@@ -316,13 +354,13 @@ class Config:
     def apply_accuracy(self) -> None:
         """Write the accuracy section into the translation's globals (`Ntable`, with a new cache key).
 
+        Explained in: pycosmolike/config.py#Config.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_fpt_internal_boost,
         cosmolike/generic_interface.cpp#cosmolike_interface::init_nonlimber_accuracy_boost,
         cosmolike/generic_interface.cpp#cosmolike_interface::init_ntable_lmax,
         cosmolike/generic_interface.cpp#cosmolike_interface::init_ntable_halo_ia_lmax,
         cosmolike/generic_interface.cpp#cosmolike_interface::init_accuracy_boost.
         """
-        from pycosmolike._translated.cosmolike import generic_interface as gi
         from pycosmolike._translated.cosmolike import structs
         values = self.ntable()
         for key, value in values.items():

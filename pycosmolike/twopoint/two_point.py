@@ -190,7 +190,7 @@ class TwoPoint:
         self.high_def_integration = int(acc["high_def_integration"])
         self.nl_nchi = int(acc["NL_Nchi"])
         self.lmax = None
-        self.lnell = self.G_pm = self.P_gs = self.P_gg = None
+        self.lnell = self.G_pm = self.P_gs = self.P_gg = self._G_stacked = None
         self._xi = self._gt = self._w = None  # (key, result) of each probe's last sums.
         self._nodes_cache = {}  # The Limber nodes, by the versions they read and the rule's order.
         self._fftlog = {}  # The non-Limber engines' work arrays ("gs", "gg").
@@ -208,7 +208,8 @@ class TwoPoint:
         return buf
 
     def apply_switches(self) -> None:
-        """Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_adopt_limber_gs,
+        """Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
+        Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_adopt_limber_gs,
         cosmolike/generic_interface.cpp#cosmolike_interface::init_adopt_limber_gg."""
         from pycosmolike._translated.cosmolike import structs
         structs.like.adopt_limber[structs.LIMBER_GS] = self.adopt_limber_gs
@@ -220,6 +221,7 @@ class TwoPoint:
         """Build the real-space operators: ln l, and G_l^pm, P_l^gs, P_l^gg of each angular bin from the Legendre
         polynomials at the bins' edges (cosmolike/basics.c, set_bin_average), once per run.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#xi_pm_tomo (the geometry tiers), cosmolike/cosmo2D.c#w_gammat_tomo (the
         geometry tiers), cosmolike/cosmo2D.c#w_gg_tomo (the geometry tiers).
         """
@@ -254,13 +256,31 @@ class TwoPoint:
         kernels.legendre._xi_pm_tomo_kernels_nb(nt, self.LMIN, L, xmin, xmax, Pmin, Pmax, dPmin, dPmax, G[0], G[1])
         kernels.legendre._w_gammat_tomo_kernel_nb(nt, self.LMIN, L, xmin, xmax, Pmin, Pmax, Pgs)
         kernels.legendre._w_gg_tomo_kernel_nb(nt, self.LMIN, L, xmin, xmax, Pmin, Pmax, Pgg)
+        if (layout.angular_bins, layout.sky) != ("averages", "curved"):
+            self._other_operators(G, Pgs, Pgg)
         self.G_pm, self.P_gs, self.P_gg = G, Pgs, Pgg
+        self._G_stacked = G.reshape(2*nt, L)  # [G_l^+; G_l^-], for xi_pm's product (a view where the rows allow)
         self._xi = self._gt = self._w = None
         self._setup_limber_ss()
         self._setup_limber_gs()
         self._setup_limber_gg()
 
     SOURCE_Z_FLOOR = 1e-6  # The sources' Limber range starts at least at this redshift (cosmolike/cosmo2D.c).
+    def _other_operators(self, G: np.array, Pgs: np.array, Pgg: np.array) -> None:
+        """The operators of `layout.angular_bins` "centers" or `layout.sky` "flat" (`twopoint/angular.py`), written over
+        the averages on the curved sky, with the vector's factor on each source leg."""
+        from pycosmolike.twopoint.angular import center_operators, flat_sky_operators, taper
+        layout, L = self.layout, self.lmax
+        if layout.angular_bins == "centers":
+            kernels_ = center_operators(layout.theta, L - 1, layout.sky)*taper(L - 1)
+        else:
+            kernels_ = flat_sky_operators(np.geomspace(*layout.vt, layout.ntheta + 1), L - 1)
+        l = np.arange(self.LMIN, L, dtype=float)
+        leg = np.sqrt((l - 1)*(l + 2)/(l*(l + 1)))
+        for out, kernel, legs in ((G[0], kernels_[0], 2), (G[1], kernels_[1], 2), (Pgs, kernels_[2], 1),
+                                  (Pgg, kernels_[3], 0)):
+            out[:, self.LMIN:L] = kernel[:, self.LMIN:]*leg**legs
+
     GL_ORDER_SS_0 = 96  # The Gauss-Legendre order of the shear Limber integral at integration accuracy 0.
     GL_ORDER_GS_0 = 64  # ... of galaxy-galaxy lensing's (per lens bin).
     GL_ORDERS = {1: 128, 2: 256, 3: 512, 4: 1024, 5: 2048, 6: 4096}  # Both, at accuracies 1 to 6; 8192 above.
@@ -319,6 +339,7 @@ class TwoPoint:
         computed exactly on a coarse grid of N_ell[NODES_COARSE] nodes (0: on every dense node) and read onto the
         dense one by a natural cubic spline; the Gauss-Legendre rule in a.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_ss_tomo_limber (the geometry tier).
         """
         from pycosmolike._translated.cosmolike import basics
@@ -352,6 +373,7 @@ class TwoPoint:
         """Galaxy-galaxy lensing's Limber table grids: N_ell dense nodes in ln l from max(LMIN_TAB, 1) to LMAX + 1,
         with the coarse grid, the spin prefactors, and the Gauss-Legendre rule of each lens bin's range.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_gs_tomo_limber (the geometry tier).
         """
         from pycosmolike._translated.cosmolike import basics
@@ -374,6 +396,7 @@ class TwoPoint:
     def _setup_limber_gg(self) -> None:
         """Clustering's Limber table grid: N_ell nodes in ln l from max(LMIN_TAB, 1) to LMAX + 1, every one exact.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_gg_tomo_limber (the geometry tier).
         """
         from pycosmolike._translated.cosmolike import basics
@@ -393,6 +416,7 @@ class TwoPoint:
         """The shear Limber table, C_l^EE and C_l^BB of every pair (`tab` [2][npairs][nell]), recomputed when the
         cosmology or the shear's nuisance changed.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_ss_tomo_limber (the physics tier; the integrals by `_ss_work`, at the
         nodes from `Cosmology.nodes`, kept by `_source_nodes`).
         """
@@ -434,6 +458,7 @@ class TwoPoint:
         """The cosmology at each lens bin's Limber nodes (the rule w on the panels of `GalaxyDensity.limber_panels`),
         kept while the cosmology and the lenses' nuisance do not change (the caller must not release them).
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#create_cosmo_nodes_lens (the calls).
         """
         key = (self._key(self.cosmology, self.lenses), int(w.n))
@@ -454,13 +479,15 @@ class TwoPoint:
     def _ss_work(self, cn: "object", lx: np.array, nell: int, NSIZE: int, table: np.array) -> None:
         """The shear Limber integrals at the multipoles lx, every pair, EE and BB:
 
-            C_l^EE,ij = sum_p w_p (dchi/da)/f_K^2 l(l-1)(l+1)(l+2)/(l+1/2)^4 [W_k^i W_k^j P - W_s^i C_1^j ... ],
+            C_l^EE,ij = sum_p w_p (dchi/da)/f_K^2 l(l-1)(l+1)(l+2)/(l+1/2)^4 {W_k^i W_k^j - W_k^i W_s^j C_1^j
+                - W_s^i C_1^i W_k^j + W_s^i C_1^i W_s^j C_1^j} P,
 
         at the nodes p of `cn`, with the windows and alignment amplitudes of the sources (`Shear.window_args`) and
-        P(k, a) at k = (l + 1/2)/f_K (`Cosmology.limber_p`); the sum by the translation's kernel
-        `_C_ss_tomo_limber_sum_nb`. NLA (or no alignments) only; TATT, halo-model alignments, and the plain loops run
-        the translation's engine.
+        P(k, a) at k = (l + 1/2)/f_K (`Cosmology.limber_p`), the EE spectrum under NLA, whose BB is 0; the sum by the
+        translation's kernel `_C_ss_tomo_limber_sum_nb`. NLA (or no alignments) only; TATT, halo-model alignments, and
+        the plain loops run the translation's engine.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_ss_tomo_limber_work (its compiled path).
         """
         from pycosmolike._translated.cosmolike import basics
@@ -540,6 +567,7 @@ class TwoPoint:
         With `table_lin`, also the linear term the non-Limber correction subtracts, (D/D(a_piv))^2 P_lin(k, a_piv)
         with b_1 and C_1 only, in the same pass (`_pivots`).
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_gs_tomo_limber_work (its compiled path, the full model and the linear
         term).
         """
@@ -592,6 +620,7 @@ class TwoPoint:
         With `table_lin`, also the linear term the non-Limber correction subtracts, (D/D(a_piv))^2 P_lin(k, a_piv)
         with b_1 only (under "dc1", P_lin(k, a) unpivoted), in the same pass.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_gg_tomo_limber_nointerp_ells,
         cosmolike/cosmo2D.c#C_gg_tomo_limber_nl_lin_nointerp_ells, cosmolike/cosmo2D.c#C_gg_tomo_limber_work (its
         compiled path, the full model and the linear term).
@@ -642,6 +671,7 @@ class TwoPoint:
         """C_l^EE and C_l^BB of every shear pair at the integers lmin..lmax-1, by the shear engine at the table's
         nodes, written at Cl[0/1][pair][l].
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_ss_tomo_limber_nointerp_batch,
         cosmolike/cosmo2D.c#C_ss_tomo_limber_nointerp_ells.
         """
@@ -663,6 +693,7 @@ class TwoPoint:
         """C_l^gs of every pair kept at the integers lmin..lmax-1, by the galaxy-galaxy lensing engine at the
         table's nodes, written at Cl[pair][l].
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_gs_tomo_limber_nointerp_batch (and the full model of
         #C_gs_tomo_limber_nl_lin_nointerp_ells).
         """
@@ -683,6 +714,7 @@ class TwoPoint:
     def _batch_gg(self, lmin: int, lmax: int, NSIZE: int, Cl: np.array) -> None:
         """C_l^gg of every lens bin at the integers lmin..lmax-1, written at Cl[bin][l].
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_gg_tomo_limber_nointerp_batch.
         """
         from pycosmolike._translated.cosmolike import basics
@@ -700,6 +732,7 @@ class TwoPoint:
         """Galaxy-galaxy lensing's Limber table, C_l^gs of every pair kept (`tab` [npairs][nell]), recomputed when the
         cosmology, the shear's nuisance, or the lenses' changed.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_gs_tomo_limber (the physics tier; the integrals by `_gs_work`, at each
         lens bin's nodes, `_lens_nodes`).
         """
@@ -727,6 +760,7 @@ class TwoPoint:
         """Clustering's Limber table, C_l^gg of every lens bin (`tab` [nbin][nell]), recomputed when the cosmology or
         the lenses changed.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_gg_tomo_limber (the physics tier; the integrals by `_gg_ells`).
         """
         from pycosmolike._translated.cosmolike import basics
@@ -741,10 +775,15 @@ class TwoPoint:
         self._gg_key = key
         return gg
 
+    def _nonlimber_tolerance(self, default: float) -> float:
+        given = self.cfg.accuracy.nonlimber_tolerance
+        return default if given is None else float(given)
+
     def _nonlimber_gs(self, Cl: np.array, tol: float) -> None:
         """C_l^gs of every pair at l < LMAX_NOLIMBER: the non-Limber engine in blocks of 16 multipoles, each pair
         frozen once it agrees with Limber to `tol`, then the Limber table from the freeze point on.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_gs_tomo (the engine by `_gs_core`).
         """
         from pycosmolike._translated.cosmolike import basics
@@ -772,6 +811,7 @@ class TwoPoint:
         """C_l^gg of every lens bin at l < LMAX_NOLIMBER: the non-Limber engine in blocks of 16 multipoles, each bin
         frozen once it agrees with Limber to `tol`, then Limber (the table above LMIN_TAB) from the freeze point on.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_cl_tomo (the engine by `_gg_core`).
         """
         from pycosmolike._translated.cosmolike import basics
@@ -834,6 +874,7 @@ class TwoPoint:
         (LMAX[pair], its freeze point). Writes Cl at the multipoles a pair reached; returns the Limber C_l(P_delta),
         CLnl [pair][l] at the runs' multipoles. Models outside the twins' cover run the translation's engine.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_gs_tomo_core.
         """
         from pycosmolike._translated.cosmolike import basics
@@ -946,6 +987,7 @@ class TwoPoint:
 
         as `_gs_core` (the pivot a = 1 under "dc1"; the magnification slot only where some b_mag differs from 0).
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_cl_tomo_core.
         """
         from pycosmolike._translated.cosmolike import basics
@@ -953,6 +995,9 @@ class TwoPoint:
         lw = None
         if not self._gg_runs_translation():
             lw = self.lenses.window_args(self.cosmology)
+        nz_range = self.cfg.accuracy.nonlimber_magnification == "nz_range"
+        if lw is None and nz_range:
+            raise ValueError("accuracy.nonlimber_magnification 'nz_range' needs the kernels' own path")
         if lw is None:
             _fallback("C_cl_tomo_core", "the plain loops or a model outside the kernels' cover")
             return cosmo2D.C_cl_tomo_core(Cl, LMAX, tol, runs, nruns)
@@ -978,6 +1023,9 @@ class TwoPoint:
                 CLlin[i, l] = tlin[i, m]
 
         zlo, zhi = self._lens_ranges()
+        if nz_range:  # The kernel rows end at the n(z) table's support, as in the core before ad317e3.
+            zlo, zhi = (np.array(edge[:nbins], dtype=float) for edge in (self.lenses.sample.zmin,
+                                                                         self.lenses.sample.zmax))
         rsd = 1 if (1 == cosmo2D.include_RSD_GG and 0 == cosmo2D.include_HOD_GX) else 0
         c = self.cosmology
         nzs = (lw[1][0], lw[1][1], lw[1][2], lw[1][3], lw[1][4])  # Placeholders of the source rows' types, unused.
@@ -1099,11 +1147,11 @@ class TwoPoint:
         tuple of two np.array, shape: `(npairs, ntheta)`, dtype: ``float``
             Read-only: the cached arrays themselves.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#xi_pm_tomo (its physics tier: C_l^EE and C_l^BB at every l < lmax, below
         `LMIN_TAB` by quadrature and above it from the Limber table, then the sums against G_l^pm).
         """
         from pycosmolike.support import accel
-        from pycosmolike._translated.cosmolike import basics
         from pycosmolike._translated.cosmolike import cosmo2D
         key = self._key(self.cosmology, self.sources)
         if self._xi is not None and self._xi[0] == key:
@@ -1118,19 +1166,27 @@ class TwoPoint:
                 Cl[0][i][l] = Cl[1][i][l] = 0.0
         ss = self.limber_ss()  # The table built here, single-threaded.
         self._batch_ss(self.LMIN, LT, NSIZE, Cl)
+        # C_l^BB is zero (no B-modes, as under NLA) exactly when its table and its part below LMIN_TAB are: The fill
+        # interpolates the table linearly, so it would write zeros, and its fill and sums are skipped.
+        with_bb = bool(accel.rows_2d(ss.tab[1], NSIZE, ss.nell).any() or accel.rows_2d(Cl[1], NSIZE, LT).any())
         if isinstance(Cl, np.ndarray):
-            for c in range(2):
+            for c in range(2 if with_bb else 1):
                 kernels.limber._limber_fill_interp_rows_nb(NSIZE, accel.rows_2d(ss.tab[c], NSIZE, ss.nell), Cl[c], LT,
                                                            L, self.lnell, ss.lim[0], 1.0/ss.lim[2], ss.nell)
         else:
             for nz in range(NSIZE):
                 cosmo2D.limber_fill_interp(2, [ss.tab[0][nz], ss.tab[1][nz]], [Cl[0][nz], Cl[1][nz]], LT, L,
                                            self.lnell, ss.lim[0], 1.0/ss.lim[2], ss.nell)
-        xipm = basics.malloc2d(2, NSIZE*nt)
-        kernels.legendre._legendre_sums_xipm_nb(NSIZE, nt, self.LMIN, L, accel.rows_2d(self.G_pm[0], nt, L),
-                                                accel.rows_2d(self.G_pm[1], nt, L), accel.rows_2d(Cl[0], NSIZE, L),
-                                                accel.rows_2d(Cl[1], NSIZE, L), xipm[0], xipm[1])
-        result = (np.array(xipm[0][:NSIZE*nt]).reshape(NSIZE, nt), np.array(xipm[1][:NSIZE*nt]).reshape(NSIZE, nt))
+        # The sums over l as products of matrices against [G_l^+; G_l^-] (BLAS): xi_+ = EE G^+ + BB G^+ and
+        # xi_- = EE G^- - BB G^-, in place of the C's (EE + BB) G^+ and (EE - BB) G^-, each sum in BLAS's order.
+        # Within the tolerance (docs/speed.md, Dec 17, 2026).
+        G = self._G_stacked[:, self.LMIN:L]
+        ee = accel.rows_2d(Cl[0], NSIZE, L)[:, self.LMIN:] @ G.T
+        if with_bb:
+            bb = accel.rows_2d(Cl[1], NSIZE, L)[:, self.LMIN:] @ G.T
+            result = (ee[:, :nt] + bb[:, :nt], ee[:, nt:] - bb[:, nt:])
+        else:
+            result = (np.ascontiguousarray(ee[:, :nt]), np.ascontiguousarray(ee[:, nt:]))
         _read_only(result)  # Cached and returned as it is: a caller cannot change later vectors.
         self._xi = (key, result)
         return result
@@ -1143,6 +1199,7 @@ class TwoPoint:
         np.array, shape: `(npairs, ntheta)`, dtype: ``float``
             Read-only: the cached arrays themselves.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#w_gammat_tomo (its physics tier: C_l^gs at every l < lmax, Limber, or the
         non-Limber C_gs_tomo below `LMAX_NOLIMBER` with its early switch to Limber at `GS_NONLIMBER_TOLERANCE`;
         then the sums against P_l^gs).
@@ -1166,7 +1223,7 @@ class TwoPoint:
             self._batch_gs(self.LMIN, LT, NSIZE, Cl)
             first = LT
         else:
-            self._nonlimber_gs(Cl, self.GS_NONLIMBER_TOLERANCE)
+            self._nonlimber_gs(Cl, self._nonlimber_tolerance(self.GS_NONLIMBER_TOLERANCE))
             first = self.LMAX_NOLIMBER
         if isinstance(Cl, np.ndarray):
             kernels.limber._limber_fill_interp_rows_nb(NSIZE, accel.rows_2d(gs.tab, NSIZE, gs.nell), Cl, first, L,
@@ -1190,6 +1247,7 @@ class TwoPoint:
         np.array, shape: `(nbin, ntheta)`, dtype: ``float``
             Read-only: the cached arrays themselves.
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#w_gg_tomo (its physics tier: C_l^gg at every l < lmax, Limber, or the
         non-Limber C_cl_tomo below `LMAX_NOLIMBER` with its early switch to Limber at `GG_NONLIMBER_TOLERANCE`;
         then the sums against P_l^gg).
@@ -1214,7 +1272,7 @@ class TwoPoint:
             first = LT
         else:
             tolerance = self.GG_NONLIMBER_TOLERANCE_DC1 if self.cfg.is_dc1() else self.GG_NONLIMBER_TOLERANCE
-            self._nonlimber_gg(Cl, tolerance)
+            self._nonlimber_gg(Cl, self._nonlimber_tolerance(tolerance))
             first = self.LMAX_NOLIMBER
         if isinstance(Cl, np.ndarray):
             kernels.limber._limber_fill_interp_rows_nb(NSIZE, accel.rows_2d(gg.tab, NSIZE, gg.nell), Cl, first, L,
@@ -1231,11 +1289,13 @@ class TwoPoint:
         return result
 
     def _legendre_sums(self, NSIZE: int, nt: int, L: int, Pl: np.array, Cl: np.array, w_vec: np.array) -> None:
-        """w_vec[pair*nt + i] = sum over LMIN <= l < L of Pl[i][l] Cl[pair][l] (the kernel; the translation's plain loop
-        without Numba). Corresponds to: cosmolike/cosmo2D.c#legendre_sums."""
+        """w_vec[pair*nt + i] = sum over LMIN <= l < L of Pl[i][l] Cl[pair][l], as one product of matrices (BLAS), each
+        sum in BLAS's order where the C's adds in increasing l: within the tolerance (docs/speed.md, Dec 17, 2026).
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
+        Corresponds to: cosmolike/cosmo2D.c#legendre_sums."""
         from pycosmolike.support import accel
-        kernels.legendre._legendre_sums_nb(NSIZE, nt, self.LMIN, L, accel.rows_2d(Pl, nt, L),
-                                           accel.rows_2d(Cl, NSIZE, L), w_vec)
+        w_vec[:NSIZE*nt] = (accel.rows_2d(Cl, NSIZE, L)[:, self.LMIN:] @ accel.rows_2d(Pl, nt, L)[:, self.LMIN:].T
+                            ).ravel()
 
     @staticmethod
     def C_ss(l: float, ni: int, nj: int, EE: int = 1) -> float:
@@ -1264,6 +1324,7 @@ class TwoPoint:
         -------
         tuple of two np.array, shape: `(npairs, nell)`, dtype: ``float``
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_ss_tomo_limber_nointerp_ells (by `_ss_work`; under `cosmolike_version`
         "dc1", the tables read at each multipole, as the June 2025 Fourier assembly did).
         """
@@ -1291,6 +1352,7 @@ class TwoPoint:
         -------
         np.array, shape: `(npairs, nell)`, dtype: ``float``
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_gs_tomo_limber_nointerp_ells (by `_gs_work`) and #C_gs_tomo_ells (by
         `_gs_core`; "dc1" as above).
         """
@@ -1323,6 +1385,7 @@ class TwoPoint:
         -------
         np.array, shape: `(nbin, nell)`, dtype: ``float``
 
+        Explained in: pycosmolike/twopoint/two_point.py#TwoPoint.
         Corresponds to: cosmolike/cosmo2D.c#C_gg_tomo_limber_nointerp_ells (by `_gg_ells`) and #C_gg_tomo_ells (by
         `_gg_core`).
         """

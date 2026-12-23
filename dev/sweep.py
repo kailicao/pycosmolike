@@ -739,7 +739,7 @@ def run_case(out, name, inputs):
             folder = os.path.join(data, "dc1_real") if real else os.path.join(data, "fourier", "dc1_fourier")
             sections = {}
             if not real:
-                sections["layout"] = {"ggl_exclude": [[7, 0], [7, 1]]}
+                sections["layout"] = {"ggl_exclude": [[7, 0], [7, 1]], "fourier_bands": "centers"}
             for s, kv in case_sections(case, inputs).items():
                 sections.setdefault(s, {}).update(kv)
             if case["version"]:

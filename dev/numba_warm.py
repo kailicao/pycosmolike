@@ -46,7 +46,7 @@ def vector(repo, fourier):
     t0 = time.perf_counter()
     if fourier:
         cfg = Config.from_dataset(os.path.join(B, "fourier", "dc1_fourier"), "dc1.dataset",
-                                  layout={"ggl_exclude": [[7, 0], [7, 1]]},
+                                  layout={"ggl_exclude": [[7, 0], [7, 1]], "fourier_bands": "centers"},
                                   twopoint={"adopt_limber_gs": 1, "adopt_limber_gg": 1})
         camb, par = os.path.join(B, "camb_dc1_fourier_ml.npz"), "dc1_fourier_ml.json"
     else:

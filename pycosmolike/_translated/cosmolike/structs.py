@@ -103,6 +103,7 @@ class cosmopara:
         self.rho_crit: float = 0.0  # = 3 H_0^2/(8 pi G), critical comoving density
         self.MGSigma: float = 0.0
         self.MGmu: float = 0.0
+        self.light_deflection = None  # Not in the C: (a, Sigma) of `support/deflection.py`; None in general relativity.
         self.sigma_8: float = 0.0
 
         # NONLINEAR MATTER POWER SPECTRUM (C lines 192-213).

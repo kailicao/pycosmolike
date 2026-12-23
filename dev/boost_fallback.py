@@ -35,7 +35,8 @@ def main(argv):
     data = os.environ["PYCOSMOLIKE_DATA"]
     if fourier:
         cfg = Config.from_dataset(os.path.join(data, "fourier", "dc1_fourier"), "dc1.dataset",
-                                  accuracy={"accuracy_boost": boost}, layout={"ggl_exclude": [[7, 0], [7, 1]]})
+                                  accuracy={"accuracy_boost": boost}, layout={"ggl_exclude": [[7, 0], [7, 1]],
+                                                                                    "fourier_bands": "centers"})
         p = json.load(open(os.path.join(repo, "tests", "params", "dc1_fourier_ml.json")))
         camb = os.path.join(data, "fourier", "camb_ml_zref2.npz")
     else:

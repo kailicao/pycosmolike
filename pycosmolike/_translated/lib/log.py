@@ -5,7 +5,7 @@ spdlog::cfg::load_env_levels).
 The part for log.c translates rxi's log.c (its state, level names, and message format), which carries this notice:
 Copyright (c) 2017 rxi, under the MIT License, whose permission notice is in this repository's LICENSE.
 
-Stands for both by their C names (README, Conventions: Outside libraries): `log_fatal(fmt, *args)` takes the C's
+Stands for both by their C names (docs/conventions.md: Outside libraries): `log_fatal(fmt, *args)` takes the C's
 printf format, `spdlog_critical(fmt, *args)` spdlog's fmt format ({}, {:d}, {:.4e}). Neither stops the program: the
 C calls exit itself after log_fatal, and the translation raises SystemExit there.
 

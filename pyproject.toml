@@ -13,8 +13,12 @@ requires-python = ">=3.13"  # math.fma, for the C's fma
 dependencies = ["numpy", "scipy", "numba", "llvmlite"]  # Numba: the compiled kernels (kernels/, support/accel.py)
 
 [project.optional-dependencies]
-yaml = ["pyyaml"]  # Config.from_yaml
+yaml = ["pyyaml"]  # Config.from_yaml and Config.roman_real (the package's configs/roman_real.yaml)
 camb = ["camb"]  # cosmology.camb_run: likelihood_tables, camb_tables
+forecast = ["pyyaml", "camb"]  # a covariance (forecast.py) and a Fisher forecast (fisher.py) from the package alone
+cobaya = ["cobaya", "pyyaml", "camb"]  # the Cobaya adapter (cobaya.py)
+notebooks = ["matplotlib", "pyyaml", "camb"]  # the tutorials of notebooks/
+all = ["pyyaml", "camb", "cobaya", "matplotlib"]
 
 [tool.setuptools.packages.find]
 include = ["pycosmolike*"]

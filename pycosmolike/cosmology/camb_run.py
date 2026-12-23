@@ -4,6 +4,7 @@ Functions
 ---------
 likelihood_tables : the tables `Model.update` takes, from the cosmological parameters, on the Roman likelihood's grids.
 camb_tables : CAMB's linear and nonlinear power spectra, growth, and distances on CosmoLike's grids, for a forecast.
+euclidemu2_boost : ln of the EuclidEmulator2 boost P_NL/P_L on a grid of redshifts and wavenumbers.
 
 Notes
 -----
@@ -64,14 +65,47 @@ def likelihood_grids_dc1(space: str = "real", accuracyboost: float = 1.0) -> tup
     return z1, z2, lk
 
 
-def likelihood_tables(params: dict, kmax: float = 5.0, space: str = "real", dc1: bool = None) -> dict:
+def euclidemu2_boost(params: dict, z: np.array, log10k: np.array) -> np.array:
+    """ln of the EuclidEmulator2 boost P_NL/P_L at every (z[i], log10k[j]), `(nz, nk)`, k in h/Mpc.
+
+    As the Roman likelihood applies it: taken below z = 10 only (`z` holds no other), the boost linear in log10 k
+    between the emulator's nodes and extrapolated past them, and 1 below k = 8.73e-3 h/Mpc.
+
+    Parameters
+    ----------
+    params : dict
+        `omegam`, `omegab`, `H0`, `ns`, `As_1e9`, and `mnu`, `w`, and `wa` (all three given).
+    z, log10k : np.array
+        The redshifts, below 10, and log10 of k in h/Mpc.
+
+    Explained in: pycosmolike/cosmology/camb_run.py.
+    Corresponds to: roman_real/likelihood/_cosmolike_prototype_base.py#_cosmolike_prototype_base.set_cosmo_related
+    """
+    try:
+        import euclidemu2
+    except ImportError as e:
+        raise ImportError("nonlinear='euclidemu2' needs EuclidEmulator2's Python package (euclidemu2)") from e
+    from scipy.interpolate import interp1d
+    p = params
+    cosmology = {"Omm": p["omegam"], "As": 1e-9*p["As_1e9"], "Omb": p["omegab"], "ns": p["ns"], "h": p["H0"]/100.0,
+                 "mnu": p["mnu"], "w": p["w"], "wa": p["wa"]}
+    nodes, boost = euclidemu2.get_boost(cosmology, z, 10**np.linspace(-2.0589, 0.973, len(log10k)))
+    out = interp1d(np.log10(nodes), np.log(np.array(boost, dtype=float)), axis=1, kind="linear",
+                   fill_value="extrapolate", assume_sorted=True)(log10k)
+    out[:, 10**np.asarray(log10k) < 8.73e-3] = 0.0
+    return out
+
+
+def likelihood_tables(params: dict, kmax: float = 5.0, space: str = "real", dc1: bool = None,
+                      nonlinear: str = "takahashi") -> dict:
     """Run CAMB once and return the tables `Model.update` takes, from the cosmological parameters.
 
     Parameters
     ----------
     params : dict
         The cosmology: `omegam` (massive neutrinos included), `omegab`, `H0` in km/s/Mpc, `ns`, `As_1e9` (10^9 A_s),
-        and optionally `mnu` in eV (one massive state; default 0.06) and `tau` (default the challenge's); w = -1.
+        and optionally `mnu` in eV (one massive state; default 0.06), `tau` (default the challenge's), and the dark
+        energy's `w` and `wa` (default -1 and 0; CAMB's PPF).
         Other entries (the nuisance parameters, say) are ignored.
     kmax : float, default: 5.0
         CAMB's kmax in 1/Mpc (the challenge's real-space runs: 5; its Fourier-space runs: 20).
@@ -80,6 +114,10 @@ def likelihood_tables(params: dict, kmax: float = 5.0, space: str = "real", dc1:
     dc1 : bool, optional
         The June 2025 likelihoods' grids and growth table (no separate cb spectrum); by default, as the package's
         version setting says (`pycosmolike.support.settings.is_dc1`).
+    nonlinear : str, default: "takahashi"
+        The nonlinear power: a `halofit_version` of CAMB's ("takahashi", the challenge's; "mead2020"; ...), or
+        "euclidemu2", EuclidEmulator2's boost on the linear power below z = 10 and Takahashi's halofit above, as the
+        Roman likelihood's `non_linear_emul: 1` (needs the package `euclidemu2`).
 
     Returns
     -------
@@ -88,6 +126,7 @@ def likelihood_tables(params: dict, kmax: float = 5.0, space: str = "real", dc1:
         `lnP_nonlinear` (ln of (Mpc/h)^3, flattened in Fortran order), `G`, `z_G`, `z_1D`, `chi` (Mpc/h), and
         `sigma8`, CAMB's sigma_8 at z = 0.
 
+    Explained in: pycosmolike/cosmology/camb_run.py.
     Corresponds to: roman_real/likelihood/_cosmolike_prototype_base.py#_cosmolike_prototype_base.set_cosmo_related
 
     Examples
@@ -95,21 +134,31 @@ def likelihood_tables(params: dict, kmax: float = 5.0, space: str = "real", dc1:
     >>> model.update(nuisance, likelihood_tables({"omegam": 0.32, "omegab": 0.05, "H0": 67.0, "ns": 0.966,
     ...                                           "As_1e9": 2.1}))
     """
-    import camb
+    try:
+        import camb
+    except ImportError as e:
+        raise ImportError("the power tables need CAMB: pip install 'pycosmolike[camb]' (or [forecast], with PyYAML)") \
+            from e
 
     if dc1 is None:
         from ..support import settings
         dc1 = settings.is_dc1()
     p = params
+    missing = [name for name in ("omegam", "omegab", "H0", "ns", "As_1e9") if name not in p]
+    if missing:
+        raise ValueError(f"likelihood_tables: {', '.join(missing)} missing from the parameters")
     accuracyboost = 1.0
     z1, z2, lk = likelihood_grids_dc1(space, accuracyboost) if dc1 else likelihood_grids(accuracyboost)
     h = p["H0"]/100.0
-    mnu, tau, w, wa = p.get("mnu", 0.06), p.get("tau", LIKELIHOOD_TAU), -1.0, 0.0
+    mnu, tau = p.get("mnu", 0.06), p.get("tau", LIKELIHOOD_TAU)
+    w, wa = float(p.get("w", -1.0)), float(p.get("wa", 0.0))
+    emulator = nonlinear == "euclidemu2"
     ombh2 = p["omegab"]*h**2
     omch2 = (p["omegam"] - p["omegab"])*h**2 - (mnu*(3.046/3)**0.75)/94.0708
     pars = camb.set_params(H0=p["H0"], ombh2=ombh2, omch2=omch2, mnu=mnu, omk=0, tau=tau,
                            As=1e-9*p["As_1e9"], ns=p["ns"], lmax=10, kmax=kmax*accuracyboost,
-                           halofit_version="takahashi", AccuracyBoost=LIKELIHOOD_ACCURACY, lens_potential_accuracy=1.0,
+                           halofit_version="takahashi" if emulator else nonlinear,
+                           AccuracyBoost=LIKELIHOOD_ACCURACY, lens_potential_accuracy=1.0,
                            num_massive_neutrinos=1, nnu=3.046,
                            accurate_massive_neutrino_transfers=False, k_per_logint=LIKELIHOOD_K_PER_LOGINT)
     pars.set_dark_energy(w=w, wa=wa, dark_energy_model="ppf")
@@ -124,6 +173,12 @@ def likelihood_tables(params: dict, kmax: float = 5.0, space: str = "real", dc1:
     PKL = interp("delta_tot", False)
     lnPL = np.log(PKL.P(z2, k)).flatten(order="F") + np.log(h**3)
     lnPNL = np.log(interp("delta_tot", True).P(z2, k)).flatten(order="F") + np.log(h**3)
+    if emulator:
+        low = z2 < 10.0
+        boost = euclidemu2_boost(dict(p, mnu=mnu, w=w, wa=wa), z2[low], lk - np.log10(h))
+        lnPNL = lnPNL.reshape(z2.size, lk.size, order="F")
+        lnPNL[low] = lnPL.reshape(z2.size, lk.size, order="F")[low] + boost
+        lnPNL = lnPNL.flatten(order="F")
     if dc1:  # The 2025 likelihoods: no cb spectrum; G at k = 0.0005/Mpc on z_2D, normalized at its last node.
         lnPL_cb = lnPL
         zg = z2
@@ -166,7 +221,11 @@ def camb_tables(omegam: float, omegab: float, H0: float, ns: float, As_1e9: floa
         (log10k_2D in h/Mpc, z_2D, ln P_lin and ln P_nl in (Mpc/h)^3 flattened in Fortran order, G, z_G, z_1D,
         chi in Mpc/h, omega_nu h^2, ln P_cb,lin), the inputs of `set_cosmology`.
     """
-    import camb
+    try:
+        import camb
+    except ImportError as e:
+        raise ImportError("the power tables need CAMB: pip install 'pycosmolike[camb]' (or [forecast], with PyYAML)") \
+            from e
     from camb import model
 
     def As(As_1e9): return 1e-9 * As_1e9

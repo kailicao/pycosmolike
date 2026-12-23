@@ -21,7 +21,8 @@ def check(name: str, ok: bool) -> None:
 
 
 NAMES = {"Config": "config", "Model": "model", "Likelihood": "likelihood", "Covariance": "covariance",
-         "covariance_from_forecast": "forecast", "roman_dc1_settings": "forecast"}
+         "covariance_from_forecast": "forecast", "roman_dc1_settings": "forecast",
+         "covariance_from_model": "forecast", "covariance_at": "forecast"}
 
 import pycosmolike  # noqa: E402
 loaded = sorted(m for m in sys.modules if m.startswith("pycosmolike."))

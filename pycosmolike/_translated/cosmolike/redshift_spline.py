@@ -10,6 +10,7 @@ import math
 import numpy as np
 from pycosmolike._translated.lib import gsl, log
 from pycosmolike._translated.cosmolike import structs
+from pycosmolike.support import deflection, settings
 from pycosmolike._translated.cosmolike import basics
 from pycosmolike._translated.cosmolike import bias
 from pycosmolike._translated.cosmolike import cosmo3D
@@ -45,13 +46,16 @@ def zmax_source_photoz() -> float:
 
     Translates: cosmolike/redshift_spline.c#zmax_source_photoz (3ab49b0)
 
-    Returns the upper edge of the shifted source support, in redshift.
+    Returns the upper edge of the shifted source support, in redshift; zmax_all alone under the option
+    `settings.source_edge` "fixed" (the June 2025 code's edge, CoCoA aa1530b2's `amin_source`), or the redshift it
+    gives.
     """
     # The largest positive shift, added to the table's top (C lines 91-95).
     max_shift = 0.0
     for j in range(structs.redshift.shear_nbin):
         max_shift = max(max_shift, structs.nuisance.photoz[0, 0, j])  # fmax
-    return structs.redshift.shear_zdist_zall[structs.RANGE_MAX] + max_shift
+    return settings.source_edge_at(settings.source_edge, structs.redshift.shear_zdist_zall[structs.RANGE_MAX],
+                                   max_shift)
 
 
 # ---------------------------------------------------------------------------
@@ -2159,6 +2163,7 @@ def g_tomo(ainput: float, ni: int) -> float:
                     if i % x == 0:
                         k = i // x
                         table[j][k] = P - cosmo3D.chi(amin+i*da) * Q  # that is glens
+        deflection.apply(table, amin, amax)  # Not in the C: Sigma(a), nothing in general relativity.
         # The new stamps (C lines 2334-2337).
         _g_tomo_cache[0] = structs.Ntable.random
         _g_tomo_cache[1] = structs.cosmology.random
@@ -2338,6 +2343,7 @@ def g_lens(a: float, ni: int) -> float:
                     if i % x == 0:
                         k = i // x
                         table[j][k] = P - cosmo3D.chi(amin + i * da) * Q
+        deflection.apply(table, amin, amax)  # Not in the C: Sigma(a), nothing in general relativity.
         # The new stamps (C lines 2643-2646).
         _g_lens_cache[0] = structs.Ntable.random
         _g_lens_cache[1] = structs.cosmology.random

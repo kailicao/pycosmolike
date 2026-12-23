@@ -79,6 +79,7 @@ class Sample:
     def read(self) -> None:
         """Read the n(z) file and check that its z column increases (idempotent).
 
+        Explained in: pycosmolike/survey/survey.py#Sample.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::read_nz_sample.
         """
         if self.table is not None: return
@@ -104,6 +105,7 @@ class Sample:
         zmin, zmax : np.array, shape: `(ntomo,)`, dtype: ``float``
             Each bin's support (sources: from at least `ZMIN_SOURCE`).
 
+        Explained in: pycosmolike/survey/survey.py#Sample.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::set_lens_sample (the table and support
         parts), cosmolike/generic_interface.cpp#cosmolike_interface::set_source_sample (the table and support parts).
         """
@@ -134,6 +136,7 @@ class Sample:
         """Write the sample into `redshift` (its table, range, support, cache key, and, for the lenses, the
         fiducial means).
 
+        Explained in: pycosmolike/survey/survey.py#Sample.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::set_lens_sample_size,
         cosmolike/generic_interface.cpp#cosmolike_interface::set_lens_sample,
         cosmolike/generic_interface.cpp#cosmolike_interface::set_source_sample_size,
@@ -241,6 +244,7 @@ class Survey:
         """Write the n(z) reconstruction settings into `Ntable` (before the samples are loaded, so that nothing
         is reloaded: the survey is fixed for a run).
 
+        Explained in: pycosmolike/survey/survey.py#Survey.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_photoz_histogram_akima,
         cosmolike/generic_interface.cpp#cosmolike_interface::init_photoz_conventions.
         """

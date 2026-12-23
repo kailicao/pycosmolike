@@ -51,7 +51,8 @@ class Baryons:
 
     def __init__(self, scenario: str | None = None) -> None:
         if scenario is not None:
-            raise ValueError("cosmology.baryons: only None is supported in this version (DC1)")
+            raise ValueError("cosmology.baryons: only None is supported in this version (DC1); a scenario's ratio "
+                             "enters through the tables, pycosmolike.cosmology.FeedbackProvider")
         self.scenario = scenario
 
 
@@ -109,6 +110,7 @@ class Cosmology:
     def apply_runmode(self) -> None:
         """Write the run mode into `pdeltaparams.runmode`.
 
+        Explained in: pycosmolike/cosmology/cosmology.py#Cosmology.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_cosmo_runmode.
         """
         from pycosmolike._translated.cosmolike import structs
@@ -118,6 +120,7 @@ class Cosmology:
         """Move to the provider's point: each part is installed (and written into `cosmology`, with a new cache
         key) only if it changed, or always with `force`.
 
+        Explained in: pycosmolike/cosmology/cosmology.py#Cosmology.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::set_cosmological_parameters,
         cosmolike/generic_interface.cpp#cosmolike_interface::set_linear_power_spectrum,
         cosmolike/generic_interface.cpp#cosmolike_interface::set_linear_power_spectrum_cb,
@@ -142,7 +145,19 @@ class Cosmology:
         self._set_lnP("lnP", log10k, z2d, np.asarray(c["lnP_nonlinear"], dtype=float), force)
         zG = z2d if len(c["z_G"]) == 0 else np.asarray(c["z_G"], dtype=float)
         self._set_growth(zG, np.asarray(c["G"], dtype=float), force)
+        self._set_light_deflection(c.get("light_deflection"))
         self._set_distances(np.asarray(c["z_1D"], dtype=float), np.asarray(c["chi"], dtype=float), force)
+
+    def _set_light_deflection(self, table: "dict | None") -> None:
+        """Sigma(a) on every lensing efficiency (`support/deflection.py`), or None (general relativity)."""
+        from pycosmolike._translated.cosmolike import structs
+        new = None if table is None else np.array([table["a"], table["Sigma"]], dtype=float)
+        if new is not None and (not np.all(np.isfinite(new)) or np.any(np.diff(new[0]) <= 0)):
+            raise ValueError("cosmology light_deflection: finite values at increasing scale factors")
+        old = structs.cosmology.light_deflection
+        if (old is None) != (new is None) or (new is not None and not np.array_equal(old, new)):
+            structs.cosmology.light_deflection = new
+            self._new_key()
 
     def _new_key(self) -> None:
         """A part changed: a new version for the families that read the cosmology, and a new cache key for the
@@ -324,6 +339,7 @@ class Cosmology:
         """The cosmology at the nodes of a Gauss-Legendre rule in a on [amin, amax]: a, the weights, chi, D, H/H0,
         and dchi/da (a `cosmo2D.cosmo_nodes`, `data[CN_NPARAMS][npts]`), for the Limber integrals.
 
+        Explained in: pycosmolike/cosmology/cosmology.py#Cosmology.
         Corresponds to: cosmolike/cosmo2D.c#create_cosmo_nodes (from the cosmology's own tables, by the kernel
         `kernels.background._nodes_nb`; the plain loops run the translation's function, the kernel's reference).
         """
@@ -333,6 +349,7 @@ class Cosmology:
         """The cosmology at the nodes of the rule w on each panel [lower[q], upper[q]], the panels concatenated
         (`w.n` nodes each), as `nodes`.
 
+        Explained in: pycosmolike/cosmology/cosmology.py#Cosmology.
         Corresponds to: cosmolike/cosmo2D.c#create_cosmo_nodes_lens (the nodes; its panels; the range and the split are
         the lens tracer's, `GalaxyDensity.limber_panels`).
         """
@@ -352,28 +369,41 @@ class Cosmology:
         or P_NL: the table, its sizes, the log10 k axis's start and inverse step, c/H0, and the z axis's uniform
         segments.
 
-        Corresponds to: cosmolike/cosmo3D.c (the translation's p_at_a_args; from the cosmology's own tables, not the
-        global structure).
+        Explained in: pycosmolike/cosmology/cosmology.py#Cosmology.
+        Corresponds to: cosmolike/cosmo3D.c#Pdelta_at_a (the translation's p_at_a_args; from the cosmology's own tables,
+        not the global structure).
         """
         return self._p_args["lnPL" if linear else "lnP"]
 
     def p_lin_args(self) -> tuple:
         """The arguments of P_lin(k, a)'s twin (`kernels.background._p_lin_nb`): the table, its sizes, the log10 k
-        axis's start and inverse step, the z axis's uniform segments, and c/H0. Corresponds to: cosmo3D's p_lin_args."""
+        axis's start and inverse step, the z axis's uniform segments, and c/H0.
+        Explained in: pycosmolike/cosmology/cosmology.py#Cosmology.
+        Corresponds to: cosmolike/cosmo3D.c#p_lin (its table's arguments; the translation's p_lin_args).
+        """
         t, nk, nz, xmin, inv_dx, coverH0, nseg, start, seg_xmin, seg_inv_dx = self._p_args["lnPL"]
         return (t, nk, nz, xmin, inv_dx, nseg, start, seg_xmin, seg_inv_dx, coverH0)
 
     def chi_args(self) -> tuple:
-        """The arguments of chi(a)'s twins (`kernels.background._chi_all_nb`, `_hoverh0_nb`). Corresponds to: cosmo3D's
-        chi_args."""
+        """The arguments of chi(a)'s twins (`kernels.background._chi_all_nb`, `_hoverh0_nb`).
+        Explained in: pycosmolike/cosmology/cosmology.py#Cosmology.
+        Corresponds to: cosmolike/cosmo3D.c#chi_all, cosmolike/cosmo3D.c#hoverh0 (their tables' arguments; the
+        translation's chi_args).
+        """
         return self._chi_args
 
     def a_chi_args(self) -> tuple:
-        """The arguments of a(chi)'s twin (`kernels.background._a_chi_nb`). Corresponds to: cosmo3D's a_chi_args."""
+        """The arguments of a(chi)'s twin (`kernels.background._a_chi_nb`).
+        Explained in: pycosmolike/cosmology/cosmology.py#Cosmology.
+        Corresponds to: cosmolike/cosmo3D.c#a_chi (its table's arguments; the translation's a_chi_args).
+        """
         return self._a_chi_args
 
     def f_growth_args(self) -> tuple:
-        """The arguments of f(z)'s twin (`kernels.background._f_growth_nb`). Corresponds to: cosmo3D's f_growth_args."""
+        """The arguments of f(z)'s twin (`kernels.background._f_growth_nb`).
+        Explained in: pycosmolike/cosmology/cosmology.py#Cosmology.
+        Corresponds to: cosmolike/cosmo3D.c#f_growth (its table's arguments; the translation's f_growth_args).
+        """
         return self._f_growth_args
 
     def limber_p(self, cn_stack: np.array, npts: np.array, nbin: int, lx: np.array, nell: int, linear: bool,
@@ -382,11 +412,12 @@ class Cosmology:
         D^2/D(a_piv)^2 P_lin(k, a_piv)), into out[bin][l][node]: P_lin if `linear` or the run mode is linear,
         else P_NL.
 
-        Corresponds to: cosmolike/cosmo2D.c (the translation's limber_p_nodes_numba; the kernel `_limber_p_nodes_nb`,
-        unchanged).
+        Explained in: pycosmolike/cosmology/cosmology.py#Cosmology.
+        Corresponds to: cosmolike/cosmo3D.c#Pdelta (at every node; the translation's limber_p_nodes_numba; the kernel
+        `_limber_p_nodes_nb`, with log10 k from one logarithm per multipole and one per node, `split_log`).
         """
         kernels.limber._limber_p_nodes_nb(nbin, npts, cn_stack, lx, nell, pivot, apiv, invgf2,
-                                          self.p_args(linear or self.linear), out)
+                                          self.p_args(linear or self.linear), out, True)
 
     # The translation's readers, for inspection and tests (the two-point functions call them directly).
 

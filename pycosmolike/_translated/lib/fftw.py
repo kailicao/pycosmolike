@@ -1,7 +1,7 @@
 """FFTW 3 as CosmoLike calls it: one-dimensional complex, real-to-complex (r2c), and complex-to-real (c2r) plans, their
 execution on the planned arrays or on new ones, and their destruction.
 
-Stands for FFTW's C interface, by its C names (README, Conventions: Outside libraries). A plan records its length n
+Stands for FFTW's C interface, by its C names (docs/conventions.md: Outside libraries). A plan records its length n
 (from n, not from the arrays, since plans are made on views), its kind, its sign, and the arrays it was planned on;
 `fftw_execute` runs it on those, `fftw_execute_dft`, `fftw_execute_dft_r2c`, and `fftw_execute_dft_c2r` on new ones,
 writing the output in place. An `fftw_complex` array is either complex128 (where <complex.h> comes first, so FFTW's

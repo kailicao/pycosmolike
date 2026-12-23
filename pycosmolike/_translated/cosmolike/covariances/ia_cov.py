@@ -14,12 +14,13 @@ import math
 import numpy as np
 
 from pycosmolike._translated.lib import log
-from pycosmolike._translated.lib import simde
 from pycosmolike._translated.cosmolike import IA
 from pycosmolike._translated.cosmolike import basics
 from pycosmolike._translated.cosmolike import cosmo3D
 from pycosmolike._translated.cosmolike import pt_cfastpt
 from pycosmolike._translated.cosmolike import structs
+from pycosmolike.kernels.covariance import _tatt_loop_rows_nb, _tatt_spectra_cov_nb
+from pycosmolike.support import accel
 
 
 # SIMD vocabulary. A v2d holds two doubles side by side, in positions
@@ -175,6 +176,7 @@ def tatt_spectra_cov(radial: object, nell: int, ell: np.ndarray, ee: np.ndarray,
     # Each worker writes only its own node's entries.
     # (C lines 153-157.)
     # OpenMP: parallel for over node, schedule(static) (C line 158)
+    growth4 = np.empty(nnode)
     for node in range(nnode):
         a = radial.geometry[0][node]
 
@@ -183,7 +185,7 @@ def tatt_spectra_cov(radial: object, nell: int, ell: np.ndarray, ee: np.ndarray,
         # so it scales as D^4.
         # (C lines 162-166.)
         growth = cosmo3D.growfac(a)
-        growth4 = growth*growth*growth*growth
+        growth4[node] = growth*growth*growth*growth
 
         # C1, C2 and b_TA of every source catalog at this shell (IA.c).
         # (C lines 168-173.)
@@ -192,42 +194,13 @@ def tatt_spectra_cov(radial: object, nell: int, ell: np.ndarray, ee: np.ndarray,
             amplitude[1, source, node] = IA.IA_A2_Z1(a, growth, source)
             amplitude[2, source, node] = IA.IA_BTA_Z1(a, growth, source)
 
-        # For each multipole, interpolate the ten rows at k = (ell+1/2)/f_K.
-        # (C lines 175-213.)
-        for index in range(nell):
-            lnk = math.log((ell[index]+0.5)/radial.geometry[2][node])
-
-            # Match the core's finite FAST-PT support: outside [lnk_min, lnk_max]
-            # no one-loop term is extrapolated, and all ten entries stay zero.
-            # The NLA matter power in ee is unaffected.
-            for role in range(10):
-                loop[index, node, role] = 0.0
-            if (lnk >= lnk_min
-                    and lnk <= lnk_max):
-                # position counts table steps from lnk_min; its integer part is
-                # the left sample and its fraction the interpolation weight.
-                position = (lnk-lnk_min)*inv_step
-                left = int(position)
-                fraction = position-left
-
-                # The core convention places its final support edge one cell
-                # beyond the table's samples. For lnk in that last cell, from the
-                # final sample up to lnk_max, left+1 would step past the table;
-                # like cosmo2D.c's hold-last-node clamp, use left = N-2 with zero
-                # fraction there, which reads the penultimate sample. Retain this
-                # explicit convention for model agreement.
-                # Question (see the page, test 2): the penultimate sample, not the last, is read in the last cell.
-                if left+1 >= structs.FPTIA.N:
-                    left = structs.FPTIA.N-2
-                    fraction = 0.0
-
-                # Linear interpolation in ln k, times D^4. The core's LERP writes
-                # the same straight line as values[left] + fraction*(values[left+1]
-                # - values[left]), so the two agree up to rounding.
-                for role in range(10):
-                    values = structs.FPTIA.tab[role]
-                    loop[index, node, role] = (growth4
-                                               * ((1.0-fraction)*values[left]+fraction*values[left+1]))
+    # For each multipole, interpolate the ten rows at k = (ell+1/2)/f_K (C lines 175-213): the Numba kernel of that
+    # loop, with the C's finite support in ln k and its last cell (accel.py; tests/cov_tatt.py has the loop).
+    # Question (see the page, test 2): the penultimate sample, not the last, is read in the last cell.
+    ell = np.asarray(ell[:nell], dtype=np.float64)
+    _tatt_loop_rows_nb(ell, np.asarray(radial.geometry, dtype=np.float64),
+                       np.asarray([structs.FPTIA.tab[role][:structs.FPTIA.N] for role in range(10)]),
+                       growth4, lnk_min, lnk_max, inv_step, accel.threads(), loop)
 
     # --- 2. PROJECT gI, GI/IG AND II CORRECTIONS FOR EVERY FIELD PAIR ---
 
@@ -258,162 +231,14 @@ def tatt_spectra_cov(radial: object, nell: int, ell: np.ndarray, ee: np.ndarray,
     # shell weight; neither parity channel can leak into the other.
     # (C lines 218-242.)
     # OpenMP: parallel for collapse(2) over (index, pair), schedule(static) (C line 243)
-    for index in range(nell):
-        for pair in range(npair):
-            # first <= second are the two fields of this output row; indices
-            # below nlens are lenses.
-            # (C lines 246-249.)
-            first = int(pairs[0, pair])
-            second = int(pairs[1, pair])
-
-            # B starts from zero for every pair. A lens-lens pair has no source
-            # leg, so its E row stays the NLA input and its B row stays zero.
-            # (C lines 251-256.)
-            bb[pair][index] = 0.0
-            if second < nlens:
-                continue
-
-            # Angular factors: shift2 = (ell+1/2)^2 and the spin-2 factor of one
-            # source leg (ell >= 1 keeps the square root real).
-            # (C lines 258-263.)
-            # Question (see the page, question 1): the spin factor vanishes at ell = 1.
-            l = ell[index]
-            shift2 = (l+0.5)*(l+0.5)
-            spin = math.sqrt((l-1)*l*(l+1)*(l+2))/shift2
-            source2 = second-nlens
-
-            # scalar: for this pair, starting from E = B = 0,
-            #   for (int node=0; node<nnode; node++) {
-            #     ... delta_e and delta_b of the node, as computed below ...
-            #     E = fma(measure, delta_e, E);
-            #     B = fma(measure, delta_b, B);
-            #   }
-            #   ee[pair][index] += E;
-            #   bb[pair][index] = B;
-            # measure = dchi/f_K^2 = geometry[3][node]/geometry[2][node]^2. The
-            # vector code keeps E in lane 0 and B in lane 1; it never adds them.
-
-            # integral = [E, B] = [0, 0] (setzero sets both lanes to 0.0).
-            # (C lines 265-277.)
-            integral: v2d = simde.simde_mm_setzero_pd()
-
-            # Each shell contributes its local shape correlations, weighted by
-            # the number of sources there and by lensing geometry (step 3 of the
-            # derivation). The two SIMD sums integrate E and B over exactly the
-            # same shells, in increasing node order.
-            # (C lines 279-283.)
-            for node in range(nnode):
-                power = loop[index][node]
-
-                # FAST-PT rows follow the shared core convention:
-                #   0/1: quadratic tidal auto power, E/B;
-                #   2+3: density with density-weighted alignment;
-                #   4/5: density-weighted alignment auto power, E/B;
-                #   6+7: density with the quadratic tidal field;
-                #   8/9: weighted alignment with the quadratic tidal field, E/B.
-                # These rows contain D^4 but no source-bin amplitudes yet.
-                # ta_delta and mix_delta add the two E rows of each cross power.
-                # (C lines 284-295.)
-                ta_delta = power[2]+power[3]
-                mix_delta = power[6]+power[7]
-
-                # The second field is always a source here. c12, c22 and b2 are its
-                # C1, C2 and b_TA (b2 is not a galaxy bias); n2 is its density
-                # window n_s2; gi2 = C1 b_TA (rows 2+3) - 5 C2 (rows 6+7) is its
-                # delta-I power beyond NLA, without the minus sign.
-                # (C lines 297-305.)
-                c12 = amplitude[0, source2, node]
-                c22 = amplitude[1, source2, node]
-                b2 = amplitude[2, source2, node]
-                n2 = radial.window[0][second][node]
-                gi2 = c12*b2*ta_delta-5.0*c22*mix_delta
-
-                # Shell weight dchi/f_K^2: geometry[2] holds f_K and geometry[3]
-                # the positive dchi weight.
-                # (C lines 307-312; delta_e is set on both branches below.)
-                distance = radial.geometry[2][node]
-                measure = radial.geometry[3][node]/(distance*distance)
-                delta_b = 0.0
-
-                if first < nlens:
-                    # gI correlates the lens density/magnification with the source
-                    # alignment. galaxy is W_g of step 3, with the magnification
-                    # factor ell(ell+1)/(ell+1/2)^2. The minus sign follows the
-                    # positive-C1 convention; one source leg gives one spin factor.
-                    # (C lines 314-321.)
-                    galaxy = (radial.window[0][first][node]
-                              + l*(l+1)/shift2*radial.window[1][first][node])
-                    delta_e = -spin*galaxy*n2*gi2
-                else:
-                    # Source-source: c11, c21 and b1 are C1, C2 and b_TA of the first
-                    # source (b1 is not a galaxy bias); n1 is its density window,
-                    # lens1 and lens2 are the two lensing windows W_kappa, and gi1 is
-                    # the first source's delta-I power beyond NLA.
-                    # (C lines 322-334.)
-                    source1 = first-nlens
-                    c11 = amplitude[0, source1, node]
-                    c21 = amplitude[1, source1, node]
-                    b1 = amplitude[2, source1, node]
-                    n1 = radial.window[0][first][node]
-                    lens1 = radial.window[1][first][node]
-                    lens2 = radial.window[1][second][node]
-                    gi1 = c11*b1*ta_delta-5.0*c21*mix_delta
-
-                    # II combines density-weighted alignment, linear/quadratic
-                    # cross terms and quadratic auto power. The E expression
-                    # excludes C11*C12*P, already present in the NLA input. The two
-                    # -[...] brackets of I multiply to a plus sign; -5 and 25 carry
-                    # the quadratic-field normalization.
-                    # (C lines 336-345.)
-                    ii_e = (c11*c12
-                            * (b1*b2*power[4]+(b1+b2)*ta_delta)
-                            - 5.0*(c11*c22+c12*c21)*mix_delta
-                            - 5.0*(c11*b1*c22+c12*b2*c21)*power[8]
-                            + 25.0*c21*c22*power[0])
-                    # B has no linear term: the linear tidal field has no B mode.
-                    # (C lines 346-349.)
-                    ii_b = (c11*c12*b1*b2*power[5]
-                            - 5.0*(c11*b1*c22+c12*b2*c21)*power[9]
-                            + 25.0*c21*c22*power[1])
-
-                    # GI and IG each pair one source's lensing with the other's
-                    # alignment, with the minus sign of the positive-C1 convention;
-                    # two source legs give spin^2.
-                    # (C lines 351-356.)
-                    delta_e = (spin*spin
-                               * (-n1*lens2*gi1-n2*lens1*gi2+n1*n2*ii_e))
-                    delta_b = spin*spin*n1*n2*ii_b
-
-                # values = [delta_e, delta_b]: set_pd takes lane 1 first and lane 0
-                # last. These are different parity channels, not bins.
-                # (C lines 359-361.)
-                values: v2d = simde.simde_mm_set_pd(delta_b, delta_e)
-
-                # weight = [measure, measure]: set1 copies the common dchi/f_K^2
-                # into both lanes.
-                # (C lines 363-365.)
-                weight: v2d = simde.simde_mm_set1_pd(measure)
-
-                # scalar: E = fma(measure, delta_e, E); B = fma(measure, delta_b, B).
-                # fmadd computes weight*values + integral in each lane, appending
-                # one weighted shell to each channel independently, with one
-                # rounding per lane where the processor has a fused instruction.
-                # (C lines 367-371.)
-                integral = simde.simde_mm_fmadd_pd(weight, values, integral)
-
-            values = np.zeros(2)
-
-            # values[0..1] = [E, B]: storeu writes lane 0 to values[0] and lane 1
-            # to values[1]. This ordinary two-double array needs no special
-            # vector alignment; it is a different variable from the vector
-            # values inside the node loop, whose scope ended with that loop.
-            # (C lines 374-380.)
-            simde.simde_mm_storeu_pd(values, integral)
-
-            # scalar: ee[pair][index] += E; bb[pair][index] = B.
-            # (C lines 382-384.)
-            ee[pair][index] += values[0]
-            bb[pair][index] = values[1]
+    # The Numba kernel of this loop (accel.py; the plain loop, with the C's lines, is in tests/cov_tatt.py).
+    # Question (see the page, question 1): the spin factor vanishes at ell = 1.
+    e_modes, b_modes = np.empty((npair, nell)), np.empty((npair, nell))
+    _tatt_spectra_cov_nb(ell, np.asarray(radial.geometry, dtype=np.float64), np.asarray(radial.window), nlens,
+                         amplitude, loop, pairs, accel.threads(), e_modes, b_modes)
+    for pair in range(npair):
+        ee[pair][:nell] += e_modes[pair]
+        bb[pair][:nell] = b_modes[pair]
 
     # Release the scratch: one free per grouped array.
     # (C lines 388-391.)

@@ -10,6 +10,7 @@ import numpy as np
 
 from pycosmolike import kernels
 from pycosmolike.config import Config
+from pycosmolike.support import settings
 from pycosmolike.survey import Sample
 from pycosmolike.tracers.tracer import Tracer
 
@@ -57,6 +58,7 @@ class Shear(Tracer):
         functions and limiting magnitude.
     update : m, the photo-z shifts, the alignment amplitudes, and the halo-model alignments' parameters (each copied
         into `nuisance`).
+    idle_amplitudes : The alignment amplitudes given and not 0 that the vector's alignment model does not read.
     W_kappa, W_source : The lensing and source windows of a bin.
     nz : n(z) of a bin with its photo-z shift.
 
@@ -98,7 +100,8 @@ class Shear(Tracer):
                                  "needs \"GAMA\" or \"DEEP2\"; CosmoLike stops with \"Missing Luminosity function\" "
                                  "without one)")
             m_lim = cfg.survey.m_lim
-            if m_lim is None or isinstance(m_lim, bool) or not isinstance(m_lim, (int, float)) or not np.isfinite(m_lim):
+            if (m_lim is None or isinstance(m_lim, bool) or not isinstance(m_lim, (int, float))
+                    or not np.isfinite(m_lim)):
                 raise ValueError(f"survey.m_lim: {m_lim!r} (IA_redshift_evolution 1 needs the source sample's limiting "
                                  "apparent magnitude)")
             self.luminosity_function, self.m_lim = t.luminosity_function, float(m_lim)
@@ -120,6 +123,7 @@ class Shear(Tracer):
     def apply_switches(self) -> None:
         """The halo-model alignment switch (`cosmo2D`'s include_halo_IA); a flip draws a new `nuisance.random_ia`.
 
+        Explained in: pycosmolike/tracers/shear.py#Shear.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_include_halo_IA.
         """
         from pycosmolike._translated.cosmolike import structs
@@ -132,6 +136,7 @@ class Shear(Tracer):
         """The alignment model; under IA_NLA_LF, also the luminosity functions (`LF_coefficients`) and the limiting
         magnitude (`survey.m_lim`), which CosmoLike's interface does not set.
 
+        Explained in: pycosmolike/tracers/shear.py#Shear.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::init_IA_fastpt,
         cosmolike/IA.c#set_LF_GAMA, cosmolike/IA.c#set_LF_DEEP2.
         """
@@ -144,8 +149,25 @@ class Shear(Tracer):
             (IA.set_LF_GAMA if self.luminosity_function == "GAMA" else IA.set_LF_DEEP2)()
             structs.survey.m_lim = self.m_lim
 
+    def idle_amplitudes(self, params: dict) -> list:
+        """The alignment amplitudes given and not 0 that the vector's alignment model has no use for: the
+        second-order ones under NLA, and the numbers beyond those that the redshift dependence reads.
+
+        Explained in: pycosmolike/tracers/shear.py#Shear.
+        """
+        from pycosmolike._translated.cosmolike import IA
+        reads = {IA.IA_REDSHIFT_BINNING: (self.nbin, self.nbin, self.nbin), IA.IA_REDSHIFT_EVOLUTION: (2, 2, 1),
+                 IA.IA_NLA_LF: (2, 0, 0)}.get(self.IA_redshift_evolution, (0, 0, 0))
+        if self.IA_model != IA.IA_MODEL_TATT:
+            reads = (reads[0], 0, 0)
+        prefix = self.cfg.tracers.param_prefix
+        names = [f"{prefix}{amplitude}_{i + 1}" for amplitude, count in zip(("A1", "A2", "BTA"), reads)
+                 for i in range(count, self.nbin)]
+        return [name for name in names if params.get(name, 0.0) != 0.0]
+
     def update(self, params: dict, force: bool = False) -> None:
-        """Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::set_nuisance_shear_calib,
+        """Explained in: pycosmolike/tracers/shear.py#Shear.
+        Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::set_nuisance_shear_calib,
         cosmolike/generic_interface.cpp#cosmolike_interface::set_nuisance_shear_photoz,
         cosmolike/generic_interface.cpp#cosmolike_interface::set_nuisance_IA (each value kept where it changed less than
         fdiff's tolerance; under IA_NLA_LF, which that setter leaves alone, the ten parameters of the model in
@@ -214,6 +236,7 @@ class Shear(Tracer):
         `nuisance.ia_halo`, `nuisance.ia_red`, and `nuisance.ia_hod`; a change draws new `nuisance.random_ia_halo` and
         `nuisance.random_ia`.
 
+        Explained in: pycosmolike/tracers/shear.py#Shear.
         Corresponds to: cosmolike/halo_wrapper.cpp#cosmolike_interface::set_nuisance_ia_halo_cpp.
         """
         from pycosmolike._translated.cosmolike import structs
@@ -259,30 +282,34 @@ class Shear(Tracer):
         redshift dependence, the amplitudes `ia` [3][bins], 1 + z_0, C_1 rho_cr, and Omega_m; None for a model the
         twins do not cover (IA_NLA_LF).
 
-        Corresponds to: cosmolike/IA.c (the translation's IA_args; from the tracer's own state).
+        Explained in: pycosmolike/tracers/shear.py#Shear.
+        Corresponds to: cosmolike/IA.c#IA_A1_Z1, cosmolike/IA.c#IA_A2_Z1, cosmolike/IA.c#IA_BTA_Z1 (the translation's
+        IA_args; from the tracer's own state).
         """
-        from pycosmolike._translated.cosmolike import IA
-        if self.IA_redshift_evolution not in (IA.NO_IA, IA.IA_REDSHIFT_BINNING, IA.IA_REDSHIFT_EVOLUTION):
+        if self.IA_redshift_evolution not in kernels.tracers.IA_TWIN_MODELS:
             return None
         return (int(self.IA_redshift_evolution), self.ia, float(self.oneplusz0), float(self.c1rhocrit),
                 float(Omega_m))
 
     def zmax_photoz(self) -> float:
-        """The far edge in z of the shifted support: zall_max + max(0, max_j dz_j).
+        """The far edge in z of the shifted support: zall_max + max(0, max_j dz_j); zall_max alone under
+        `accuracy.source_edge` "fixed" (the June 2025 code's edge), or the redshift it gives.
 
+        Explained in: pycosmolike/tracers/shear.py#Shear.
         Corresponds to: cosmolike/redshift_spline.c#zmax_source_photoz.
         """
         max_shift = 0.0
         for j in range(self.nbin):
             max_shift = max(max_shift, self.dz[j])
-        return self.sample.zall[1] + max_shift
+        return settings.source_edge_at(self.cfg.accuracy.source_edge, self.sample.zall[1], max_shift)
 
     def nz_args(self) -> tuple | None:
         """The arguments of the n(z) twin (`kernels.tracers._nz_source_photoz_nb`): the interpolant and the photo-z
         shifts; None on the Akima path.
 
-        Corresponds to: cosmolike/redshift_spline.c (the translation's nz_source_photoz_args; the interpolant the
-        tracer's own).
+        Explained in: pycosmolike/tracers/shear.py#Shear.
+        Corresponds to: cosmolike/redshift_spline.c#nz_source_photoz (the translation's nz_source_photoz_args; the
+        interpolant the tracer's own).
         """
         nz = self._nz_fine()
         if nz is None:
@@ -293,6 +320,7 @@ class Shear(Tracer):
         """The arguments of the lensing efficiency's twin (`kernels.tracers._g_tomo_nb`), its table kept by the
         cosmology's version and the photo-z shifts.
 
+        Explained in: pycosmolike/tracers/shear.py#Shear.
         Corresponds to: cosmolike/redshift_spline.c#g_tomo (its table; by the translation's kernel `_g_tomo_table_nb`).
         """
         photoz = tuple(self.dz[:self.nbin])
@@ -303,7 +331,9 @@ class Shear(Tracer):
         with its photo-z, the lensing efficiency's table, and the alignment amplitudes; None when the twins do not
         cover the models (the Akima n(z), IA_NLA_LF).
 
-        Corresponds to: cosmolike/cosmo2D.c (the translation's limber_source_args; the n(z) and the efficiency the
+        Explained in: pycosmolike/tracers/shear.py#Shear.
+        Corresponds to: cosmolike/radial_weights.c#W_kappa, cosmolike/radial_weights.c#W_source (the translation's
+        limber_source_args; the n(z) and the efficiency the
         tracer's own).
         """
         nz_args, ia_args = self.nz_args(), self.ia_args(cosmology.Omega_m)

@@ -3,6 +3,7 @@
 Classes
 -------
 Likelihood : The measured data vector with its mask and covariance, and the chi^2 of a theory vector.
+VaryingCovarianceLikelihood : A Gaussian likelihood whose covariance follows the point (chi^2 + ln det C).
 
 Notes
 -----
@@ -118,6 +119,7 @@ class Likelihood:
         -------
         Likelihood
 
+        Explained in: pycosmolike/likelihood.py#Likelihood.
         Corresponds to: cosmolike/generic_interface.hpp#cosmolike_interface::init_data_Mx2pt_N (3x2pt),
         cosmolike/generic_interface.hpp#cosmolike_interface::IP::set_mask,
         cosmolike/generic_interface.cpp#cosmolike_interface::IP::set_data,
@@ -156,6 +158,7 @@ class Likelihood:
     def set_baryon_pcs(self, pcs: np.array) -> None:
         """Keep the baryonic principal components, one row per entry of the vector and one column per component.
 
+        Explained in: pycosmolike/likelihood.py#Likelihood.
         Corresponds to: cosmolike/generic_interface.hpp#cosmolike_interface::BaryonScenario::set_pcs.
         """
         pcs = np.array(pcs, dtype=float)
@@ -170,6 +173,7 @@ class Likelihood:
         its terms in the C's order (Q_1 PC_1 first), so the sums are the C's bit for bit, though the loop runs over
         the components with the entries inside, where the C's runs over the entries.
 
+        Explained in: pycosmolike/likelihood.py#Likelihood.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::compute_add_baryons_pcs.
         """
         Q = np.asarray(Q, dtype=float)
@@ -190,8 +194,10 @@ class Likelihood:
         """The sampled amplitudes Q_1 .. Q_npcs from a point's parameters, <prefix>BARYON_Q<i>, 0 where absent (as
         cocoa_roman_real's likelihood reads them).
 
-        Corresponds to: roman_real/likelihood/_cosmolike_prototype_base.py#_cosmolike_prototype_base.internal_get_datavector
-        (its amplitudes).
+        Explained in: pycosmolike/likelihood.py#Likelihood.
+        Corresponds to:
+        roman_real/likelihood/_cosmolike_prototype_base.py#_cosmolike_prototype_base.internal_get_datavector (its
+        amplitudes).
         """
         return [float(params.get(f"{prefix}BARYON_Q{i + 1}", 0)) for i in range(self.BARYON_NPCS)]
 
@@ -205,7 +211,8 @@ class Likelihood:
         return mask
 
     def _set_mask(self, mask: np.array, name: str) -> None:
-        """Corresponds to: cosmolike/generic_interface.hpp#cosmolike_interface::IP::set_mask (3x2pt; the mask given)."""
+        """Explained in: pycosmolike/likelihood.py#Likelihood.
+        Corresponds to: cosmolike/generic_interface.hpp#cosmolike_interface::IP::set_mask (3x2pt; the mask given)."""
         mask = np.asarray(mask)
         if mask.shape != (self.ndata,):
             raise ValueError(f"likelihood: {name} of shape {mask.shape} for {self.ndata} entries")
@@ -221,6 +228,7 @@ class Likelihood:
     def _invert(self, cov: np.array) -> None:
         """Check and invert the masked covariance (through its correlation matrix).
 
+        Explained in: pycosmolike/likelihood.py#Likelihood.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::IP::set_inv_cov (without the CMB band
         powers' Hartlap factor, outside this version's layouts).
         """
@@ -295,6 +303,7 @@ class Likelihood:
         -------
         float
 
+        Explained in: pycosmolike/likelihood.py#Likelihood.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::IP::get_chi2.
         """
         if theory.size != self.ndata:
@@ -309,6 +318,7 @@ class Likelihood:
         """Write the likelihood into `like.Ndata` and the translation's `IP` singleton, for the translation's code that
         reads them (the bindings, the baryonic principal components).
 
+        Explained in: pycosmolike/likelihood.py#Likelihood.
         Corresponds to: cosmolike/generic_interface.hpp#cosmolike_interface::init_data_Mx2pt_N (3x2pt).
         """
         structs.like.Ndata = self.ndata
@@ -320,3 +330,178 @@ class Likelihood:
         ip.cov_masked_, ip.inv_cov_masked_ = self.cov, self.inv_cov
         ip.cov_masked_sqzd_, ip.inv_cov_masked_sqzd_ = self.cov_sqzd, self.inv_cov_sqzd
         ip.is_mask_set_ = ip.is_data_set_ = ip.is_inv_cov_set_ = True
+
+
+class VaryingCovarianceLikelihood:
+    """A Gaussian likelihood whose covariance follows the point: -2 ln L = (t - d)^T C(p)^-1 (t - d) + ln det C(p) over
+    the kept rows (the constant n ln 2 pi left out), with C(p) from a function of the point, such as a covariance of
+    the data vector's model moved by `pycosmolike.forecast.covariance_at`.
+
+    Parameters
+    ----------
+    data : np.array, shape: `(ndata,)`, dtype: ``float``
+        The measured vector in the layout's order.
+    covariance : callable
+        covariance(params) -> the covariance in the layout's order, `(ndata, ndata)` (or a dict with "total", as
+        `Covariance.compute` returns); with `precision`, the inverse covariance of the kept rows in the same layout
+        (its masked rows and columns not read).
+    layout : Layout
+    mask : np.array, shape: `(ndata,)`, dtype: ``int``, optional
+        1 for a row kept; every row by default.
+    precision : bool, default: False
+        Whether `covariance` returns the precision matrix (ln det C = -ln det of it).
+    eigenvalue : bool, default: True
+        Record the smallest eigenvalue of the kept rows' correlation matrix at each point (an O(n^3) step of about the
+        Cholesky factorization's cost), the guard of a covariance that loses positivity between points.
+
+    Attributes
+    ----------
+    logdet : float
+        ln det C of the kept rows at the last point.
+    smallest_eigenvalue : float or None
+        The smallest eigenvalue of the kept rows' correlation matrix (of the precision's, with `precision`) at the
+        last point.
+    records : list of dict
+        Per point: `logdet` and `smallest_eigenvalue`.
+
+    Methods
+    -------
+    update : The covariance at a point: its Cholesky factor, log-determinant, and smallest eigenvalue.
+    chi2 : (t - d)^T C^-1 (t - d) over the kept rows, at the last point.
+    loglike : -(chi2 + ln det C)/2, at the last point.
+
+    Notes
+    -----
+    The Cholesky factor of the kept rows' covariance (or precision) gives both the chi^2 (two triangular solves) and
+    ln det C = 2 sum ln L_ii; a covariance that is not positive definite raises `ValueError` naming the smallest
+    eigenvalue. The masked rows are left out, not zeroed, so ln det C is that of the kept rows.
+    """
+
+    def __init__(self, data: np.array, covariance, layout: Layout, mask: np.array = None, precision: bool = False,
+                 eigenvalue: bool = True) -> None:
+        self.layout = layout
+        self.ndata = layout.ndata
+        mask = np.ones(self.ndata, dtype=np.int32) if mask is None else np.asarray(mask, dtype=np.int32)
+        if mask.shape != (self.ndata,) or not np.all((mask == 0) | (mask == 1)) or not mask.any():
+            raise ValueError("VaryingCovarianceLikelihood: a mask of 0 and 1 over the layout's entries, not all 0")
+        data = np.asarray(data, dtype=float)
+        if data.shape != (self.ndata,):
+            raise ValueError(f"VaryingCovarianceLikelihood: data of shape {data.shape} for {self.ndata} entries")
+        self.mask = mask
+        self.keep = np.flatnonzero(mask)
+        self.data_sqzd = data[self.keep]
+        expands_inverse = getattr(covariance, "inverse", None)  # A `fisher.CovarianceExpansion` says what it gives.
+        if expands_inverse is not None:
+            if expands_inverse != bool(precision):
+                raise ValueError("VaryingCovarianceLikelihood: an expansion of the "
+                                 + ("inverse needs precision=True" if expands_inverse
+                                    else "covariance needs precision=False"))
+            if expands_inverse and not np.array_equal(covariance.kept, self.keep):
+                raise ValueError("VaryingCovarianceLikelihood: the inverse was expanded on other rows than the mask's "
+                                 "(give CovarianceExpansion keep=mask)")
+        self.covariance = covariance
+        self.precision = bool(precision)
+        self.eigenvalue = bool(eigenvalue)
+        self.factor = None
+        self.logdet = None
+        self.smallest_eigenvalue = None
+        self.records = []
+
+    DEFAULT_NODES = {"exact_lmax": 300, "per_decade": 400}  # The option gaussian_nodes's default nodes.
+
+    @classmethod
+    def from_model(cls, data: np.array, model, mask: np.array = None, low: "bool | str" = False, gaussian_nodes=None,
+                   choices: dict = None, eigenvalue: bool = True,
+                   survey: dict = None) -> "VaryingCovarianceLikelihood":
+        """The likelihood with the covariance of the data vector's model at each point: made by
+        `pycosmolike.forecast.covariance_from_model` at the first point, moved by `covariance_at` after; `update`
+        then takes the point as (params, tables), the model's parameters and the provider's tables.
+
+        Parameters
+        ----------
+        data, mask, eigenvalue : as the constructor's.
+        model : Model
+            The data vector's model (its layout is the likelihood's).
+        low : bool or "middle", default: False
+            The covariance's coarse accuracy (`forecast.LOW_ACCURACY`), or the one between (`forecast.MIDDLE_ACCURACY`).
+        gaussian_nodes : dict or bool, optional
+            The covariance's option `gaussian_nodes` (the Gaussian part's sums over multipoles on nodes, about 2e-7
+            of sqrt(C_ii C_jj) from the exact sums, `docs/checks/covariance.md`): a dict ({"exact_lmax": 300,
+            "per_decade": 400}), or True for `DEFAULT_NODES`; by default (None or False) the exact sums. Real space
+            only, as the covariance's option.
+        choices : dict, optional
+            `covariance_from_model`'s choices.
+        survey : dict, optional
+            `covariance_from_model`'s survey; by default DC1's.
+        """
+        from pycosmolike.forecast import covariance_at, covariance_from_model
+        nodes = dict(cls.DEFAULT_NODES) if gaussian_nodes is True else (gaussian_nodes or None)
+        if nodes is not None and not isinstance(nodes, dict):
+            raise ValueError("VaryingCovarianceLikelihood.from_model: gaussian_nodes is a dict, a bool, or None")
+        if nodes is not None and str(model.layout.space) != "real":
+            raise ValueError("VaryingCovarianceLikelihood.from_model: gaussian_nodes is an option of real space")
+        made = {}
+
+        def covariance(point):
+            params, tables = point
+            if "cov" not in made:
+                made["cov"] = covariance_from_model(model, params, tables, survey=survey, low=low,
+                                                    choices=choices)
+                if nodes is not None:
+                    made["cov"].settings["gaussian_nodes"] = dict(nodes)
+            else:
+                covariance_at(made["cov"], params, tables)
+            return made["cov"].compute(space=str(model.layout.space))  # the model's angular bins or bands
+
+        like = cls(data, covariance, model.layout, mask, eigenvalue=eigenvalue)
+        like.model_covariance = made  # Its "cov", once made: the covariance object, for its records.
+        like.gaussian_nodes = nodes
+        return like
+
+    def update(self, params: dict) -> None:
+        """The covariance (or precision) at the point: its Cholesky factor, ln det C, and the smallest eigenvalue."""
+        matrix = self.covariance(params)
+        if isinstance(matrix, dict):
+            matrix = matrix["total"]
+        matrix = np.asarray(matrix, dtype=float)
+        if matrix.shape != (self.ndata, self.ndata):
+            raise ValueError(f"VaryingCovarianceLikelihood: a matrix of shape {matrix.shape} for {self.ndata} entries")
+        kept = matrix[np.ix_(self.keep, self.keep)]
+        kept = 0.5*(kept + kept.T)
+        smallest = None
+        if self.eigenvalue:
+            sigma = np.sqrt(np.abs(np.diag(kept)))
+            smallest = float(np.linalg.eigvalsh(kept/np.outer(sigma, sigma))[0])
+        try:
+            factor = np.linalg.cholesky(kept)
+        except np.linalg.LinAlgError:
+            if smallest is None:
+                sigma = np.sqrt(np.abs(np.diag(kept)))
+                smallest = float(np.linalg.eigvalsh(kept/np.outer(sigma, sigma))[0])
+            raise ValueError("VaryingCovarianceLikelihood: the " + ("precision" if self.precision else "covariance")
+                             + f" is not positive definite at this point (smallest eigenvalue of its correlation "
+                             f"matrix {smallest})") from None
+        logdet = 2.0*float(np.sum(np.log(np.diag(factor))))
+        self.factor = factor
+        self.logdet = -logdet if self.precision else logdet
+        self.smallest_eigenvalue = smallest
+        self.records.append({"logdet": self.logdet, "smallest_eigenvalue": smallest})
+
+    def chi2(self, theory: np.array) -> float:
+        """(t - d)^T C^-1 (t - d) over the kept rows, at the last point (`update`)."""
+        if self.factor is None:
+            raise ValueError("VaryingCovarianceLikelihood.chi2: no point yet (call update first)")
+        theory = np.asarray(theory, dtype=float)
+        if theory.size != self.ndata:
+            raise ValueError(f"VaryingCovarianceLikelihood.chi2: a vector of {theory.size} entries for {self.ndata}")
+        delta = theory[self.keep] - self.data_sqzd
+        if self.precision:  # P = L L^T: chi^2 = |L^T delta|^2.
+            y = self.factor.T @ delta
+        else:  # C = L L^T: chi^2 = |L^-1 delta|^2.
+            from scipy.linalg import solve_triangular
+            y = solve_triangular(self.factor, delta, lower=True)
+        return float(y @ y)
+
+    def loglike(self, theory: np.array) -> float:
+        """-(chi^2 + ln det C)/2 at the last point (`update`), the constant n ln 2 pi left out."""
+        return -0.5*(self.chi2(theory) + self.logdet)

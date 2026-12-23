@@ -1,7 +1,9 @@
 """The frozen references of the package: the DC1 data vectors and covariance from the classes, in two checks.
 
 1. Bit for bit (their 64-bit patterns) against the package's own results (tests/references/), so that any change to the
-   numbers shows.
+   numbers shows. The bits are those of the platform the references were frozen on: the kernels call the C library's
+   math functions, and the real-space sums over multipoles are BLAS products (OpenBLAS 0.3.34 there, the same bits on
+   1, 4, and 16 threads), so another C library, BLAS, or CPU may give other bits, within the second check's tolerance.
 2. Within the tolerance against the translation's results (tests/references/translation/: those of a tree where the
    classes and the translation gave the same bits). The package's kernels may reorder the C's arithmetic where the
    result stays within the C's own spread across compilers (docs/checks/real-space.md): a data vector passes if its
@@ -21,7 +23,10 @@ measured in docs/checks/covariance.md.
 
 The halo model's intrinsic alignments (tracers.include_halo_IA 1, Fortuna et al. 2021) have a real-space vector of
 their own at the maximum-likelihood point, with galaxy-galaxy lensing in Limber as the option requires and the Roman
-project's test values of its parameters (HALO_IA), checked as the other vectors.
+project's test values of its parameters (HALO_IA), checked as the other vectors. So do TATT alignments (tracers.IA_model
+1, with the parameters of TATT), the one vector here whose shear correlations have nonzero B-modes, which the classes
+sum on a path of their own; its translation reference is the run of the branch `legacy` (tests/sweep_translation.py,
+case real-tatt).
 
 The halo model's shared functions (the halo occupation, ngal and its tables, bias_norm, the warm-up of the spectra's
 tables, and the ln k spline), which the classes' halo options call through the translation, are checked apart: their
@@ -38,6 +43,7 @@ Usage, from this folder (the inputs as tests/README.md describes; one process fo
     COV_LOW=1 python test_references.py covariance   # or without COV_LOW, at full accuracy (about 4 minutes)
     COV_LOW=1 python test_references.py covariance-fourier   # the covariance of the E-mode bands, at low accuracy
     python test_references.py real-halo-ia  # real space with the halo model's intrinsic alignments
+    python test_references.py real-tatt     # real space with TATT alignments, whose B-modes are nonzero
     python test_references.py hod-gx           # real space with the HOD galaxy spectra (tracers.include_HOD_GX 1)
     python test_references.py halo-shared   # the halo model's shared functions against the translation's
 Each run prints one line per check and ends with PASS, or exits with status 1.
@@ -124,13 +130,33 @@ def real_halo_ia(camb, ref):
     same(f"real space, halo-model alignments, {ref}", model.compute_data_vector(like.mask), ref, like)
 
 
+# TATT (tracers.IA_model 1) with the tidal-torquing amplitude and the density weighting set, so that the shear
+# correlations' B-modes are nonzero (the option sweep's case real-tatt, dev/sweep.py): A2 0.4 and its redshift slope
+# -0.8, b_TA 0.6.
+TATT = {"roman_A2_1": 0.4, "roman_A2_2": -0.8, "roman_BTA_1": 0.6}
+
+
+def real_tatt(camb, ref):
+    from pycosmolike.config import Config
+    from pycosmolike.likelihood import Likelihood
+    from pycosmolike.model import Model
+    params = json.load(open(os.path.join(HERE, "params", "dc1_real_ml.json")))
+    params.update(TATT)
+    cfg = Config.from_dataset(os.path.join(B, "dc1_real"), "dc1.dataset", tracers={"IA_model": 1})
+    model = Model.from_config(cfg)
+    like = Likelihood.from_config(cfg, model.layout)
+    like.apply()
+    model.update(params, dict(np.load(camb)))
+    same(f"real space, TATT, {ref}", model.compute_data_vector(like.mask), ref, like)
+
+
 def fourier(camb, lgs, lgg, ref):
     from pycosmolike.config import Config
     from pycosmolike.likelihood import Likelihood
     from pycosmolike.model import Model
     params = json.load(open(os.path.join(HERE, "params", "dc1_fourier_ml.json")))
     cfg = Config.from_dataset(os.path.join(B, "fourier", "dc1_fourier"), "dc1.dataset",
-                              layout={"ggl_exclude": [[7, 0], [7, 1]]},
+                              layout={"ggl_exclude": [[7, 0], [7, 1]], "fourier_bands": "centers"},
                               twopoint={"adopt_limber_gs": lgs, "adopt_limber_gg": lgg})
     model = Model.from_config(cfg)
     like = Likelihood.from_config(cfg, model.layout)
@@ -233,6 +259,8 @@ elif what == "vectors-dc1":
     fourier(os.path.join(B, "out", "toggle", "camb_dc1_fourier_ml_dc1.npz"), 0, 0, "dc1_fourier00.npy")
 elif what == "real-halo-ia":
     real_halo_ia(os.path.join(B, "camb_dc1_real_ml.npz"), "real_halo_ia.npy")
+elif what == "real-tatt":
+    real_tatt(os.path.join(B, "camb_dc1_real_ml.npz"), "real_tatt.npy")
 elif what == "halo-shared":
     halo_shared()
 elif what == "hod-gx":

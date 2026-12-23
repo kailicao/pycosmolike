@@ -14,8 +14,12 @@ from pycosmolike.kernels import _accel
 from pycosmolike.kernels.background import (_chi_all_nb, _f_growth_nb, _hoverh0_nb)
 from pycosmolike.kernels.splines import (_interpol1d_nb)
 
+NO_IA = 0  # IA.py's NO_IA
 IA_REDSHIFT_BINNING = 2  # IA.py's IA_REDSHIFT_BINNING
 IA_REDSHIFT_EVOLUTION = 3  # IA.py's IA_REDSHIFT_EVOLUTION
+# The redshift dependences that the three alignment twins below hold (`Shear.ia_args` hands them no other); an unknown
+# one gives NaN, not an amplitude of 0.
+IA_TWIN_MODELS = (NO_IA, IA_REDSHIFT_BINNING, IA_REDSHIFT_EVOLUTION)
 B1_PER_BIN = 0  # bias.py's B1_PER_BIN
 
 
@@ -33,6 +37,8 @@ def _IA_A1_Z1_nb(a, growfac_a, n1, args):
         A_Z1 = ia[0, n1]
     elif model == IA_REDSHIFT_EVOLUTION:
         A_Z1 = ia[0, 0]*math.pow((1.0/a)/oneplusz0_ia, ia[0, 1])
+    elif model != NO_IA:
+        A_Z1 = math.nan
     x = Omega_m*c1rhocrit_ia/growfac_a
     return A_Z1 * x
 
@@ -183,6 +189,8 @@ def _IA_A2_Z1_nb(a, growfac_a, n1, args):
         A2_Z1 = ia[1, n1]
     elif model == IA_REDSHIFT_EVOLUTION:
         A2_Z1 = ia[1, 0]*math.pow(1.0/(a*oneplusz0_ia), ia[1, 1])
+    elif model != NO_IA:
+        A2_Z1 = math.nan
     x = Omega_m*c1rhocrit_ia/(growfac_a*growfac_a)
     return A2_Z1 * x
 
@@ -201,6 +209,8 @@ def _IA_BTA_Z1_nb(a, growfac_a, n1, args):
         BTA_Z1 = ia[2, n1]
     elif model == IA_REDSHIFT_EVOLUTION:
         BTA_Z1 = ia[2, 0]
+    elif model != NO_IA:
+        BTA_Z1 = math.nan
     return BTA_Z1
 
 

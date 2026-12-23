@@ -23,6 +23,7 @@ import math
 
 import numpy as np
 
+from pycosmolike.support import deflection
 from pycosmolike.config import Config
 from pycosmolike.survey import Sample
 from pycosmolike._translated.cosmolike.generic_interface_helpers import RandomNumber
@@ -36,16 +37,18 @@ def _differs(old: np.array, new: np.array) -> np.array:
 
 
 def _nz_interpolant(z: np.array, nz: np.array, zall: np.array, zmid_convention: int, fine_factor: int) -> tuple:
-    """A sample's n(z) interpolant on a uniform fine grid: the histogram's heights placed at the cells' centers (or
-    their left edges, `zmid_convention` 1), each bin normalized to a unit histogram sum (row 0 the whole sample), a
-    GSL fit through each row (`Ntable.photoz_interpolation_type`, read by the translation's allocator: cubic spline,
-    linear, Steffen), sampled on fine_factor * nzbins + 1 points just inside the fit's range, and a natural cubic there.
+    """A sample's n(z) interpolant on a uniform fine grid: the histogram's heights placed at the cells' centers: half
+    a cell above the file's z, or at the file's z where it lists the centers (`zmid_convention` 1), each bin normalized
+    to a unit histogram sum (row 0 the whole sample), a GSL fit through each row (`Ntable.photoz_interpolation_type`,
+    read by the translation's allocator: cubic spline, linear, Steffen), sampled on fine_factor * nzbins + 1 points just
+    inside the fit's range, and a natural cubic there.
 
     Parameters: z [nzbins], the file's z column; nz [ntomo][nzbins], the bins' heights; zall, the sample's whole
     range; zmid_convention (`survey.photoz_zmid_convention`); fine_factor (`Ntable.nz_fine_sampling_factor`, from
     `Config.ntable`). Returns: (fine [2][ntomo+1][nfine]: the values and the cubic's coefficients, zmin_fine,
     inv_dz_fine, nfine), the arguments of the n(z) twins.
 
+    Explained in: pycosmolike/tracers/tracer.py.
     Corresponds to: cosmolike/redshift_spline.c#nz_source_photoz (the table preparation; their midpoint path; one
     builder for both, the samples' histogram readers `zdistr_histo_n` and `pf_histo_n` being the same),
     cosmolike/redshift_spline.c#nz_lens_photoz (the table preparation; their midpoint path; one builder for both, the
@@ -201,6 +204,7 @@ class Tracer:
                     self._g_tab)
         if ok is False:
             raise ValueError("tracers: the lensing efficiency met chi = 0")
+        deflection.apply(self._g_tab, amin, amax)
         dac = (amax - amin) / (float(N_a) - 1.0)
         self._g_args = (self._g_tab, N_a, amin, amax, dac)
         self._g_key = key

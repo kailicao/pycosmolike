@@ -32,6 +32,7 @@ def forward(x: np.array, fx: np.array, Nx: int, cfg: list, toutfwd: np.array, et
     """Phase 1: each active row fx[i][j] biased by x^-nu, zero-padded to N[j][2], forward-transformed (real FFT),
     the top of its spectrum tapered by the c-window; zero coefficients for an inactive slot; the frequencies eta_m.
 
+    Explained in: pycosmolike/kernels/fftlog.py.
     Corresponds to: cosmolike/cosmo2D.c#cfftlog_ells_p1.
     """
     fb = np.empty((SIZE1, SIZE2, Nmax))
@@ -82,6 +83,7 @@ def inverse(x: np.array, Nx: int, cfg: list, LMAX: int, y: np.array, Fy: np.arra
     untouched, when an argument of the Gamma function is not finite (the caller then runs the translation's phase 2,
     whose plain loop gives cmath's special values).
 
+    Explained in: pycosmolike/kernels/fftlog.py.
     Corresponds to: cosmolike/cosmo2D.c#cfftlog_ells_p2 (its Numba path).
     """
     kmax = ke if (ke < LMAX) else LMAX

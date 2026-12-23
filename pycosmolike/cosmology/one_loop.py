@@ -52,6 +52,7 @@ class OneLoop:
         likelihood passes them: `ia` = (FPTIA, k_cut), a 12 x N array with k in h/Mpc in row -2; `bias` = (FPTbias,
         sigma4), an 8 x N array on the same k grid.
 
+        Explained in: pycosmolike/cosmology/one_loop.py#OneLoop.
         Corresponds to: cosmolike/generic_interface.cpp#cosmolike_interface::set_IA_PS,
         cosmolike/generic_interface.cpp#cosmolike_interface::set_bias_PS.
         """

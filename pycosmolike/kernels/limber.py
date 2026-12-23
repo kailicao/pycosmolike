@@ -109,14 +109,17 @@ def _limber_source_weights_nb(npts, a_, fK_, hoh0_, gf_, nsrc, WC, Omega_m, nz_a
 
 # From pycosmolike/_translated/cosmolike/cosmo2D.py
 @_accel.njit
-def _limber_p_nodes_nb(nbin, npts, cn, lx, nell, pivot, apiv, invgf2, args, out):
+def _limber_p_nodes_nb(nbin, npts, cn, lx, nell, pivot, apiv, invgf2, args, out, split_log=False):
     """Numba kernel of the Limber functions' loops over the nodes that read P(k, a) at the node's Limber wavenumbers
     k = (l + 1/2)/f_K (C_gg_tomo_limber_work, C_gs_tomo_limber_work, C_ss_tomo_limber_work): out[zl][i][p] =
     P((lx[i] + 0.5)/f_K, a) with a the node's scale factor, or, with pivot, gf^2 invgf2[zl] P(k, apiv[zl]) (the
     separable linear term), through the twins of p_lin_at_a and p_nonlin_at_a, in the plain loops' operations.
 
     Parameters: nbin; npts, cn: the nodes (cosmo_nodes_stack); lx [nell]; pivot (bool); apiv, invgf2 [nbin] (read
-        with pivot); args: p_at_a_args; out [nbin][>=nell][>=npts_max], written.
+        with pivot); args: p_at_a_args; out [nbin][>=nell][>=npts_max], written; split_log (bool, False by default:
+        the plain loops' operations): log10 k as log10(l + 1/2) - log10(f_K c/H0), the first taken once per
+        multipole and the second once per node, in place of a logarithm per multipole and node (the classes'
+        choice: within the tolerance, docs/speed.md, Dec 17, 2026).
     Returns: nothing.
     """
     # A node's multipoles in passes (the logarithms; the cells and the table's entries into work rows; the bilinear
@@ -132,6 +135,10 @@ def _limber_p_nodes_nb(nbin, npts, cn, lx, nell, pivot, apiv, invgf2, args, out)
     t11 = np.empty(nell)
     ln = np.empty(nell)
     bits = np.empty(nell, dtype=np.int64)
+    log_ell = np.empty(nell, dtype=np.float64)
+    if split_log:
+        for i in range(nell):
+            log_ell[i] = math.log10(lx[i] + 0.5)
     for zl in range(nbin):
         for p in range(npts[zl]):
             fK = cn[zl, CN_FK, p]
@@ -139,8 +146,13 @@ def _limber_p_nodes_nb(nbin, npts, cn, lx, nell, pivot, apiv, invgf2, args, out)
                 j, dy = _p_zcell_nb(apiv[zl], args)
             else:
                 j, dy = _p_zcell_nb(cn[zl, CN_A, p], args)
-            for i in range(nell):
-                lk[i] = math.log10((lx[i] + 0.5)/fK / coverH0)
+            if split_log:
+                log_dist = math.log10(fK * coverH0)
+                for i in range(nell):
+                    lk[i] = log_ell[i] - log_dist
+            else:
+                for i in range(nell):
+                    lk[i] = math.log10((lx[i] + 0.5)/fK / coverH0)
             for i in range(nell):
                 c = int((lk[i] - log10k_min) * inv_dx)
                 if c < 0:
@@ -309,9 +321,9 @@ _int_for_C_ss_tomo_limber_tatt_EE_core_nb = _accel.njit_inline(int_for_C_ss_tomo
 
 
 # From pycosmolike/_translated/cosmolike/cosmo2D.py
-# The classes call it with NLA or no alignments only (TATT and halo-model alignments run the translation's engine:
-# TwoPoint._ss_work), so its TATT terms read zeros there; kept whole, as a copy of the translation's kernel, so that it
-# gives the translation's kernel's bits.
+# Two callers. The classes (TwoPoint._ss_work) call it with NLA or no alignments only, and its TATT terms then read
+# zeros. The translation's engine (C_ss_tomo_limber_work) calls it with TATT too, for the classes as well, whose TATT
+# spectra run there; its TATT terms are then the model's.
 @_accel.njit
 def _C_ss_tomo_limber_sum_nb(nell, NSIZE, z1_of, z2_of, npts, cn, lx, WC, KIA, table):
     """Numba kernel of C_ss_tomo_limber_work's main loop without halo-model IA: the Limber sums of EE and BB over the

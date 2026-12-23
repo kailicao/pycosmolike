@@ -5,7 +5,7 @@ Translates roman_real/interface/interface.cpp (cocoa_roman_real, 0559522). The m
 specific to Roman is the data vector: real space (N = 0), three probes (M = 3), in the order {0, 1, 2} (xi_pm,
 gamma_t, w).
 
-A pybind11 module is a dictionary of the names it exposes (README, Conventions: Outside libraries): `m.def(name, f, doc,
+A pybind11 module is a dictionary of the names it exposes (docs/conventions.md: Outside libraries): `m.def(name, f, doc,
 py::arg...)` becomes a nested function of that name, with the binding's docstring and defaults, stored as
 `m[name]`, calling the bound function through its module; `m.attr(a) = ...` is `m[a] = ...`, `m.doc() = ...` is
 `m["__doc__"] = ...`. pybind11's argument checks (`.none(false)` refuses None, `.noconvert()` refuses a value of

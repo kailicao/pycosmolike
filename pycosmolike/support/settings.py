@@ -37,6 +37,19 @@
      and later commits, and 7e8f5d6, which split a lens range widened by magnification into two rules); the rules of
      the derivative and CMB-lensing spectra, not in the DC1 vectors, are 3ab49b0's.
 
+One option beside the version, `source_edge`, the far edge of the source line-of-sight integrals
+(`zmax_source_photoz`, CosmoLike's `cosmolike/redshift_spline.c`, lines 89-96 at 3ab49b0):
+
+- `"shifted"` (the default): the table's top plus the largest positive source photo-z shift, zmax_all +
+  max(0, max_j dz_j), as 3ab49b0 has it, so that every bin's integrals move with the largest shift;
+- `"fixed"`: the table's top, zmax_all, as the June 2025 code had it (CoCoA aa1530b2's `redshift_spline.c`, its
+  `amin_source`). Under `"dc1"` it reproduces the 2025 code's derivative in the largest shift, which the shifted edge
+  couples to every source bin; it is not one of the ten differences above, so `"dc1"` keeps the shifted edge unless
+  it is set (`docs/versions.md`). The classes take it from `Config.accuracy.source_edge`;
+- a redshift: every bin's integrals end there, at most at zmax_all. Where a bin's n(z) is cut off by the table's top,
+  the cut moves over the integrals' nodes with the bin's shift, and the vector jumps; an edge below the table's top by
+  more than any negative shift leaves the cut out of the integrals, so that the vector is smooth in the shifts.
+
 Set it before the interface is initialized, either in Python,
 
     from pycosmolike.support import settings
@@ -52,6 +65,7 @@ changed afterwards.
 import os
 
 VERSIONS = ("3ab49b0", "dc1")
+EDGES = ("shifted", "fixed")
 
 
 def _check(version: str) -> str:
@@ -67,6 +81,32 @@ def set_cosmolike_version(version: str) -> None:
     """Select the code reproduced: "3ab49b0" (the default) or "dc1" (the June 2025 code); see the module's docstring."""
     global cosmolike_version
     cosmolike_version = _check(version)
+
+
+source_edge: "str | float" = "shifted"
+
+
+def check_source_edge(edge: "str | float") -> None:
+    """Raise a ValueError unless `edge` is one of `EDGES` or a redshift above 0."""
+    number = isinstance(edge, (int, float)) and not isinstance(edge, bool)
+    if not (number and 0 < edge < float("inf")) and edge not in EDGES:
+        raise ValueError(f"source_edge: {edge!r} (expected one of {EDGES}, or a redshift above 0)")
+
+
+def source_edge_at(edge: "str | float", zmax_all: float, max_shift: float) -> float:
+    """The far edge in redshift under the option's value `edge`, for the n(z) table's top and the largest
+    positive shift of a source bin."""
+    if edge == "shifted":
+        return zmax_all + max_shift
+    return zmax_all if edge == "fixed" else min(float(edge), zmax_all)
+
+
+def set_source_edge(edge: "str | float") -> None:
+    """Select the far edge of the source integrals: "shifted" (the default), "fixed" (zmax_all, the June 2025
+    code's), or a redshift; see the module's docstring."""
+    global source_edge
+    check_source_edge(edge)
+    source_edge = edge
 
 
 def is_dc1() -> bool:
