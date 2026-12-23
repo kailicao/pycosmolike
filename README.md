@@ -44,6 +44,8 @@ Every C and C++ source file of the two repositories at those commits is translat
 
   In Fourier space the 2025 code had Limber C_gs and C_gg; under `"dc1"` the Fourier assembly (`generic_interface.compute_X_N_masked`) takes the Limber C_gg too.
 
+One option stands beside the version: `settings.set_source_edge("fixed")` ends the source line-of-sight integrals at the n(z) table's top, as the June 2025 code did, where the default (`"shifted"`) adds the largest positive photo-z shift; neither version sets it (`tests/source_edge_switch.py`).
+
 Set it before the interface is initialized, `settings.set_cosmolike_version("dc1")` after `from pycosmolike import settings`, or for scripts through the environment, `PYCOSMOLIKE_VERSION=dc1`; the translated code's caches are not keyed on it, so it is not to be changed after a data vector has been computed in the same process.
 
 At the Fisher paper's maximum-likelihood points, `"dc1"` differs from the paper's vectors by Δχ² 0.0006 in real space (w 6.7e-5) and 0.0008 in Fourier space (C_gg 4.7e-6; the Fourier vector of the project's assembly, `tests/fourier_project.py`), under the challenge's covariance, against 1.70 in each space for `"3ab49b0"` (with CAMB 2.0.5 and today's grids); the 2025 C build gives the paper's vectors to 7e-14. Before points 9 and 10 (Nov 14) they were 0.0078 and 0.036; the repeated node with today's rules gave 0.012 and 0.059, and the two together are the cause of the offset of the highest lens bin's C_gg (`tests/results.md`, Nov 15, 2026). What remains is within the code differences of the core's Aug 25, 2025 squash, which has no finer history, and is a known limit.

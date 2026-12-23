@@ -5,7 +5,8 @@
 - `"3ab49b0"` (the default): the core translated here, cocoa-cosmolike-core at 3ab49b0 with cocoa_roman_real at
   0559522, as written.
 - `"dc1"`: the June 2025 code used for the Roman data challenge DC1 and its Fisher paper (CoCoA aa1530b2,
-  cocoa_roman_real 8a13be5, cocoa_roman_fourier 407a35a), as far as eight known differences reach:
+  cocoa_roman_real 8a13be5, cocoa_roman_fourier 407a35a), as far as ten known differences reach (the first eight
+  here, the last two in the README, The version toggle):
   1. galaxy-galaxy lensing in Limber at every multipole (`init_adopt_limber_gs` stores 1, whatever the likelihood
      passes; non-Limber galaxy-galaxy lensing came with core 7ce8a79 and became the Roman default in
      cocoa_roman_real f75cc69);
@@ -27,7 +28,16 @@
   8. the Fourier-space C_l read from the interpolated tables at each multipole, not computed exactly there (core
      05937ea; `generic_interface.compute_X_N_masked`).
 
-Set it before the interface is initialized, either in Python,
+One option beside the version, `source_edge`, the far edge of the source line-of-sight integrals
+(`zmax_source_photoz`, CosmoLike's `cosmolike/redshift_spline.c`, lines 89-96 at 3ab49b0): `"shifted"` (the default,
+as 3ab49b0 has it), zmax_all + max(0, max_j dz_j), so that every source bin's integrals move with the largest positive
+shift; or `"fixed"`, zmax_all, as the June 2025 code had it (CoCoA aa1530b2's `redshift_spline.c`, lines 34, 859, and
+947: `amin_source` and the tables of `g_tomo` and `g2_tomo` from 1/(1 + zmax_all)). Under `"dc1"` the fixed edge
+reproduces the 2025 code's derivative in the largest shift; it is an option, not one of the differences above, so that
+the default outputs of either version do not change. Set it with `settings.set_source_edge("fixed")` before the
+interface is initialized.
+
+Set the version before the interface is initialized, either in Python,
 
     from pycosmolike import settings
     settings.set_cosmolike_version("dc1")
@@ -39,6 +49,7 @@ caches are not keyed on it: Changing it after a data vector has been computed in
 import os
 
 VERSIONS = ("3ab49b0", "dc1")
+EDGES = ("shifted", "fixed")
 
 
 def _check(version: str) -> str:
@@ -54,6 +65,23 @@ def set_cosmolike_version(version: str) -> None:
     """Select the code reproduced: "3ab49b0" (the default) or "dc1" (the June 2025 code); see the module's docstring."""
     global cosmolike_version
     cosmolike_version = _check(version)
+
+
+source_edge: str = "shifted"
+
+
+def set_source_edge(edge: str) -> None:
+    """Select the far edge of the source integrals: "shifted" (the default) or "fixed" (zmax_all, the June 2025
+    code's); see the module's docstring."""
+    global source_edge
+    if edge not in EDGES:
+        raise ValueError(f"source_edge must be one of {EDGES}, not {edge!r}")
+    source_edge = edge
+
+
+def fixed_source_edge() -> bool:
+    """True when the source integrals end at the table's top, zmax_all (`source_edge` "fixed")."""
+    return source_edge == "fixed"
 
 
 def is_dc1() -> bool:

@@ -37,6 +37,9 @@ def stats(a, b, mask):
 
 def main(fa, fb, fmask, label=""):
     a, b, mask = read(fa), read(fb), np.loadtxt(fmask)[:, 1]
+    for f, v in ((fa, a), (fb, b)):
+        if not np.all(np.isfinite(v)):
+            sys.exit(f"{f}: {np.sum(~np.isfinite(v))} entries that are not finite")
     for name, n, mx, med, ab in stats(a, b, mask):
         print(f"{label}\t{name}\t{n}\tmax {mx:.3e}\tmedian {med:.3e}\tmax|diff|/max|b| {ab:.3e}")
 

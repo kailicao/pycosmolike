@@ -8,6 +8,7 @@ comments, and the loops run in order; GSL goes through `gsl.py` by the C names, 
 """
 import math
 import numpy as np
+from pycosmolike import settings
 from pycosmolike.legacy import accel, gsl, log
 from pycosmolike.legacy.cosmolike import basics, bias, cosmo3D, structs
 
@@ -43,6 +44,12 @@ def zmax_source_photoz() -> float:
 
     Returns the upper edge of the shifted source support, in redshift.
     """
+    # Under the option source_edge "fixed" (pycosmolike.settings), the June 2025 code's edge: amin_source and the
+    # tables of g_tomo and g2_tomo started at 1/(1 + zmax_all) (CoCoA aa1530b2, redshift_spline.c lines 34, 859,
+    # 947). The shifted edge below follows max_j dz_j, so a derivative in the largest shift moves every source
+    # integral's range.
+    if settings.fixed_source_edge():
+        return structs.redshift.shear_zdist_zall[structs.RANGE_MAX]
     # The largest positive shift, added to the table's top (C lines 91-95).
     max_shift = 0.0
     for j in range(structs.redshift.shear_nbin):
